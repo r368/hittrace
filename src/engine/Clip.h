@@ -1,0 +1,47 @@
+#pragma once
+
+#include "HitDetector.h"
+#include <juce_audio_basics/juce_audio_basics.h>
+
+namespace ht
+{
+    // Turns detected hits into a MIDI clip: tempo, where beat 1 is, optional quantise.
+    struct ClipSettings
+    {
+        double bpm = 0.0;              // 0 = detect from the audio
+        double tempoHint = 0.0;        // the DAW's tempo, used when the loop is a whole number of bars at it
+        int    grid = 4;               // steps per beat: 0 = off, 2 = 8ths, 3 = 8th triplets, 4 = 16ths, 6 = 16th triplets, 8 = 32nds
+        float  strength = 1.0f;        // 0..1 how far hits move towards the grid
+        bool   startAtFirstHit = true; // skip a short silence at the start of the file
+        double startBeatOffset = 0.0;  // captured audio: where in the bar the capture began (beats)
+    };
+
+    struct ClipNote
+    {
+        double beat = 0.0;
+        int    drum = 0;
+        int    sample = 0;
+        int    velocity = 100;
+        double seconds = 0.0;
+    };
+
+    struct Clip
+    {
+        std::vector<ClipNote> notes;
+        double bpm = 120.0;
+        bool   bpmDetected = false;
+        double startSeconds = 0.0;   // where beat 0 is in the audio
+        int    bars = 1;
+
+        double secondsToBeat (double sec) const { return (sec - startSeconds) * bpm / 60.0; }
+
+        // noteForDrum: drum id -> output note (-1 drops it).
+        juce::MidiFile toMidiFile (const std::function<int (int)>& noteForDrum, int channel = 10) const;
+    };
+
+    Clip makeClip (const std::vector<HitDetector::Hit>& hits, const std::vector<float>& flux, double durationSeconds,
+                   const ClipSettings& s);
+
+    double estimateTempo (const std::vector<float>& onsetStrength, double framesPerSecond, double durationSeconds,
+                          double tempoHint = 0.0);
+}
