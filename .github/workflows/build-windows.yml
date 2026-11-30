@@ -1,0 +1,56 @@
+name: Build Windows VST3
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JUCE download
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.10-${{ runner.os }}
+
+      - name: Configure
+        run: cmake -B build -A x64
+
+      - name: Build (Release)
+        id: build
+        run: cmake --build build --config Release --parallel
+
+      - name: Engine tests
+        run: build\HitTraceTests_artefacts\Release\HitTraceTests.exe
+        shell: cmd
+
+      - name: Collect plugin
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $out = "HitTrace-Windows"
+          New-Item -ItemType Directory -Force -Path "$out/VST3", "$out/Standalone" | Out-Null
+          Copy-Item -Recurse "build/HitTrace_artefacts/Release/VST3/HitTrace.vst3" "$out/VST3/"
+          Copy-Item "build/HitTrace_artefacts/Release/Standalone/*.exe" "$out/Standalone/"
+          Copy-Item README.md "$out/"
+          @"
+          HitTrace by Red Media - install
+          1. Copy VST3\HitTrace.vst3 into C:\Program Files\Common Files\VST3\
+          2. In Ableton: Options > Preferences > Plug-Ins > Rescan.
+          3. Find it under Plug-Ins > Red Media > HitTrace and drop it on the audio track with your drums.
+          The Standalone\ app runs without a DAW.
+          "@ | Out-File -Encoding utf8 "$out/INSTALL.txt"
+
+      - name: Upload
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: HitTrace-Windows
+          path: HitTrace-Windows
+          retention-days: 30

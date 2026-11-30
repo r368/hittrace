@@ -1,0 +1,196 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include "engine/HitDetector.h"
+#include "engine/Clip.h"
+#include "maps/DrumMap.h"
+#include <atomic>
+#include <memory>
+
+namespace ht
+{
+    constexpr int laneNone   = -1;   // loaded, not on the kit yet
+    constexpr int laneIgnore = -2;   // "not a drum": helps the fit, makes no MIDI
+
+    int exclusiveGroupForLane (int lane);       // hats / snare articulations / ride + bell
+    juce::String laneLabel (int lane);
+
+    struct KitSample
+    {
+        juce::String name;
+        juce::File file;
+        juce::AudioBuffer<float> audio;          // as loaded (for audition)
+        double sampleRate = 44100.0;
+        std::vector<float> mono;                 // analysis rate
+        juce::AudioBuffer<float> atHostRate;     // for previews
+        int lane = laneNone;
+        int velLo = 1, velHi = 127;
+        float peak = 0.0f;
+    };
+
+    struct LoopAudio
+    {
+        juce::String name;
+        juce::File file;                         // empty when captured from the track
+        juce::AudioBuffer<float> audio;
+        double sampleRate = 44100.0;
+        std::vector<float> mono;
+        bool captured = false;
+        double captureBpm = 0.0;
+        double capturePpq = 0.0;
+        int beatsPerBar = 4;
+        double seconds() const { return audio.getNumSamples() / sampleRate; }
+    };
+
+    struct Settings
+    {
+        float sensitivity = 0.5f;
+        std::array<float, gv::numLanes> laneSensitivity {};
+        float dynamicsDb = 30.0f;
+        bool  otherInstruments = false;
+        int   grid = 4;                 // ClipSettings::grid
+        float strength = 1.0f;
+        int   tempoMode = 0;            // 0 detect, 1 DAW tempo, 2 typed
+        double manualBpm = 120.0;
+        bool  startAtFirstHit = true;
+        int   mapIndex = 0;
+        int   previewSource = 2;        // 0 original, 1 detected, 2 both
+    };
+}
+
+class HitTraceProcessor final : public juce::AudioProcessor,
+                                public juce::ChangeBroadcaster,
+                                private juce::AsyncUpdater
+{
+public:
+    HitTraceProcessor();
+    ~HitTraceProcessor() override;
+
+    // ---- AudioProcessor
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return "HitTrace"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    // ---- kit
+    const std::vector<std::unique_ptr<ht::KitSample>>& getSamples() const { return samples; }
+    juce::String addSampleFile (const juce::File& f, int lane = ht::laneNone, bool guessLane = true);   // error text or empty
+    void removeSample (int index);
+    void setSampleLane (int index, int lane);
+    void setSampleRange (int index, int lo, int hi);
+    void clearKit();
+    std::vector<int> samplesOnLane (int lane) const;
+    bool saveKit (const juce::File& f) const;
+    juce::String loadKit (const juce::File& f);
+
+    // ---- loop
+    const ht::LoopAudio* getLoop() const { return loop.get(); }
+    juce::String loadLoopFile (const juce::File& f);
+    void clearLoop();
+    void startCapture();
+    void stopCapture();
+    bool isCapturing() const { return capturing.load(); }
+    double capturedSeconds() const;
+    bool isWaitingForPlay() const { return capturing.load() && captureLength.load() == 0; }
+
+    // ---- settings / results
+    const ht::Settings& getSettings() const { return settings; }
+    void setSettings (const ht::Settings& s);          // re-picks, or re-analyses when needed
+    bool isAnalysing() const { return analysing.load(); }
+
+    const std::vector<ht::HitDetector::Hit>& getHits() const { return hits; }
+    const ht::Clip& getClip() const { return clip; }
+    bool hasResult() const { return analysis.valid && loop != nullptr; }
+    juce::String getStatus() const { return status; }
+    double hostBpm() const { return lastHostBpm.load(); }
+    int hitsOnLane (int lane) const;
+
+    // ---- output
+    const std::vector<gv::DrumMap>& getMaps() const { return maps; }
+    juce::String importMap (const juce::File& f);
+    int outputNoteFor (int lane) const;
+    juce::File writeMidiToTemp() const;
+    bool writeMidi (const juce::File& f) const;
+    juce::String midiName() const;
+
+    // ---- preview
+    void setPreviewPlaying (bool shouldPlay);
+    bool isPreviewPlaying() const { return previewPlaying.load(); }
+    double previewSeconds() const;        // position in the loop (seconds)
+    void audition (int sampleIndex, float gain = 0.8f);
+    void auditionLane (int lane);
+
+    juce::AudioFormatManager& getFormats() { return formats; }
+
+private:
+    class Worker;
+    friend class Worker;
+
+    void handleAsyncUpdate() override;
+    void requestAnalysis();
+    void repick();
+    void rebuildPreview();
+    void resampleForHost (ht::KitSample& s) const;
+    bool readAudio (const juce::File& f, double maxSeconds, juce::AudioBuffer<float>& out, double& sr, juce::String& err);
+    juce::ValueTree kitTree() const;
+    void restoreKit (const juce::ValueTree& kit);
+
+    juce::AudioFormatManager formats;
+    std::vector<std::unique_ptr<ht::KitSample>> samples;
+    std::unique_ptr<ht::LoopAudio> loop;
+    ht::Settings settings;
+    std::vector<gv::DrumMap> maps;
+
+    // results (message thread)
+    ht::HitDetector::Analysis analysis;
+    std::vector<ht::HitDetector::Hit> hits;
+    ht::Clip clip;
+    juce::String status { "Load your drum samples, put them on the kit, then drop in a loop." };
+
+    // analysis worker
+    std::unique_ptr<Worker> worker;
+    std::atomic<bool> analysing { false };
+    juce::CriticalSection resultLock;
+    std::unique_ptr<ht::HitDetector::Analysis> pendingResult;
+    int requestId = 0;
+
+    // audio thread
+    double hostRate = 44100.0;
+    std::atomic<double> lastHostBpm { 0.0 };
+    std::atomic<bool> capturing { false }, previewPlaying { false };
+    juce::AudioBuffer<float> captureBuffer;
+    std::atomic<int> captureLength { 0 };
+    std::atomic<double> capturePpq { 0.0 }, captureBpmAtStart { 0.0 };
+    std::atomic<int> captureBeatsPerBar { 4 };
+    bool hostWasPlaying = false;
+    std::atomic<bool> captureDone { false }, rateChanged { false };
+    std::unique_ptr<juce::AudioBuffer<float>> loopAtHost;   // message thread cache
+    double previewBeatOffset = 0.0;
+
+    juce::SpinLock previewLock;
+    std::shared_ptr<juce::AudioBuffer<float>> previewBuffer;   // swapped under previewLock
+    int previewPos = 0;
+    std::atomic<int> previewPosPublic { 0 };
+
+    juce::SpinLock auditionLock;
+    std::shared_ptr<juce::AudioBuffer<float>> auditionBuffer;
+    int auditionPos = 0;
+    float auditionGain = 0.8f;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (HitTraceProcessor)
+};

@@ -80,6 +80,7 @@ namespace ht
 
         double first = hits.empty() ? 0.0 : hits.front().seconds;
         for (auto& h : hits) first = std::min (first, h.seconds);
+        clip.beatOffset = s.startBeatOffset;
         clip.startSeconds = (! s.startAtFirstHit || s.startBeatOffset != 0.0 || first < 0.02 || first > beatSec * 0.75) ? 0.0 : first;
 
         const double totalBeats = s.startBeatOffset + (duration - clip.startSeconds) / beatSec;

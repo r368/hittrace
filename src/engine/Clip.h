@@ -31,9 +31,11 @@ namespace ht
         double bpm = 120.0;
         bool   bpmDetected = false;
         double startSeconds = 0.0;   // where beat 0 is in the audio
+        double beatOffset = 0.0;     // beat of the audio's start inside the first bar (captured audio)
         int    bars = 1;
 
-        double secondsToBeat (double sec) const { return (sec - startSeconds) * bpm / 60.0; }
+        double secondsToBeat (double sec) const { return beatOffset + (sec - startSeconds) * bpm / 60.0; }
+        double beatToSeconds (double beat) const { return startSeconds + (beat - beatOffset) * 60.0 / bpm; }
 
         // noteForDrum: drum id -> output note (-1 drops it).
         juce::MidiFile toMidiFile (const std::function<int (int)>& noteForDrum, int channel = 10) const;

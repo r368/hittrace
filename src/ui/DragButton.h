@@ -3,7 +3,7 @@
 #include "Theme.h"
 #include <functional>
 
-namespace gv
+namespace ht
 {
     // Big button you press and drag onto a DAW track.
     class DragButton final : public juce::Component

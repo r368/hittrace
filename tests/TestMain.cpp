@@ -4,6 +4,7 @@
 #include "../src/engine/HitDetector.h"
 #include "../src/engine/Clip.h"
 #include <juce_dsp/juce_dsp.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <cstdio>
 #include <map>
 
@@ -302,6 +303,35 @@ namespace
 int main (int argc, char** argv)
 {
     const int loops = 16;
+    if (argc > 2 && juce::String (argv[1]) == "wavs")
+    {
+        // Writes demo one-shots and a loop, for screenshots and manual tries.
+        const juce::File dir { juce::String (argv[2]) };
+        dir.createDirectory();
+        juce::WavAudioFormat wav;
+        auto write = [&] (const std::vector<float>& x, const juce::String& name)
+        {
+            juce::AudioBuffer<float> b (1, (int) x.size());
+            b.copyFrom (0, 0, x.data(), (int) x.size());
+            auto f = dir.getChildFile (name);
+            f.deleteFile();
+            std::unique_ptr<juce::OutputStream> os (f.createOutputStream().release());
+            std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), sr, 1, 24, {}, 0));
+            if (w != nullptr) { os.release(); w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples()); }
+        };
+        Kit k;
+        for (int d : { (int) Kick, (int) Snare, (int) HatC, (int) HatO, (int) Tom, (int) Crash }) k[d] = { makeDrum (d) };
+        k[Snare].push_back (makeDrum (Snare, { 1.0f, 0.8f, 0.45f, 5 }));
+        write (k[Kick][0], "Kick.wav"); write (k[Snare][0], "Snare hard.wav"); write (k[Snare][1], "Snare soft.wav");
+        write (k[HatC][0], "Hat closed.wav"); write (k[HatO][0], "Hat open.wav"); write (k[Tom][0], "Floor tom.wav");
+        write (k[Crash][0], "Crash.wav");
+        juce::Random r (11);
+        auto truth = randomGroove (r, 96.0, 4, true, true);
+        auto loop = render (truth, k, 16 * 60.0 / 96.0);
+        for (auto& v : loop) v *= 1.4f;
+        write (loop, "Loop 96bpm.wav");
+        return 0;
+    }
     if (argc > 1 && juce::String (argv[1]) == "sim")
     {
         std::vector<HitDetector::Sample> g;

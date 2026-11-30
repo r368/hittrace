@@ -75,6 +75,16 @@ if (HT_BUILD_TESTS)
     target_sources(HitTraceTests PRIVATE tests/TestMain.cpp ${HT_ENGINE_SOURCES})
     target_compile_definitions(HitTraceTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
     target_link_libraries(HitTraceTests PRIVATE
-        juce::juce_core juce::juce_audio_basics juce::juce_dsp
+        juce::juce_core juce::juce_audio_basics juce::juce_audio_formats juce::juce_dsp
         juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+endif()
+
+# Screenshot helper (Linux dev only): renders the editor to PNGs.
+if (HT_BUILD_SHOTS)
+    juce_add_console_app(HitTraceShots PRODUCT_NAME "HitTraceShots")
+    target_sources(HitTraceShots PRIVATE tests/Shots.cpp ${HT_ENGINE_SOURCES}
+        src/PluginProcessor.cpp src/PluginEditor.cpp src/ui/KitView.cpp src/ui/SampleBin.cpp src/ui/HitTimeline.cpp src/ui/DrumPanel.cpp)
+    target_compile_definitions(HitTraceShots PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_link_libraries(HitTraceShots PRIVATE juce::juce_audio_utils juce::juce_audio_formats juce::juce_dsp
+        juce::juce_recommended_config_flags)
 endif()
