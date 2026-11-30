@@ -105,6 +105,17 @@ namespace
         return x;
     }
 
+    void writeWav (const juce::File& f, const std::vector<float>& x)
+    {
+        juce::WavAudioFormat wav;
+        juce::AudioBuffer<float> b (1, (int) x.size());
+        b.copyFrom (0, 0, x.data(), (int) x.size());
+        f.deleteFile();
+        std::unique_ptr<juce::OutputStream> os (f.createOutputStream().release());
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), sr, 1, 24, {}, 0));
+        if (w != nullptr) { os.release(); w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples()); }
+    }
+
     // ---- loops ---------------------------------------------------------------------
     struct TruthHit { double seconds; int drum; int velocity; int variant; };
 
@@ -581,6 +592,57 @@ int main (int argc, char** argv)
         int ons = 0;
         for (auto* ev : *mf.getTrack (0)) if (ev->message.isNoteOn()) ++ons;
         check (ons == (int) clip.notes.size() && ons > 10, "MIDI file has every note (" + juce::String (ons) + ")");
+    }
+
+    // Find sounds in the loop: no one-shots given, build the kit from the recording.
+    std::printf ("--- find sounds in loop ---\n");
+    {
+        int kindsOk = 0, runs = 0; double f1k = 0, f1s = 0, f1h = 0;
+        for (int seed = 40; seed < 46; ++seed)
+        {
+            juce::Random rr (seed);
+            const double bpm = 90.0 + rr.nextInt (40);
+            auto truth = randomGroove (rr, bpm, 4, false, false);
+            auto audio = render (truth, exact, 16 * 60.0 / bpm);
+            const auto found = HitDetector::findSounds (audio);
+            bool k = false, sn = false, h = false;
+            std::vector<HitDetector::Sample> kit;
+            juce::String names;
+            for (auto& f : found)
+            {
+                names << HitDetector::kindName (f.kind) << "(" << f.count << (f.primary ? "*" : "") << " bw" << f.bandwidth << ") ";
+                int lane = -1;
+                switch (f.kind)   // NOLINT
+                {
+                    case HitDetector::Kind::Kick:      k = true;  lane = Kick; break;
+                    case HitDetector::Kind::Snare:     sn = true; lane = Snare; break;
+                    case HitDetector::Kind::HatClosed: h = true;  lane = HatC; break;
+                    case HitDetector::Kind::HatOpen:   lane = HatO; break;
+                    case HitDetector::Kind::Cymbal:    lane = Crash; break;
+                    case HitDetector::Kind::Tom:       lane = Tom; break;
+                    case HitDetector::Kind::Other:     break;
+                }
+                if (lane >= 0 && ! std::any_of (kit.begin(), kit.end(), [&] (auto& x) { return x.drum == lane; }))
+                    kit.push_back (given (f.mono, lane));
+            }
+            if (std::getenv ("HT_FIND")) std::printf ("  seed %d: %s\n", seed, names.toRawUTF8());
+            kindsOk += (k && sn && h) ? 1 : 0;
+            ++runs;
+            HitDetector::PickSettings ps; ps.sensitivity = 0.5f;
+            const auto foundHits = HitDetector::pick (HitDetector::analyse (audio, kit, {}), ps);
+            auto sc = score (truth, foundHits);
+            f1k += sc[Kick].f1(); f1s += sc[Snare].f1(); f1h += sc[HatC].f1();
+            if (std::getenv ("HT_FIND"))
+            {
+                std::vector<HitDetector::Sample> ref { given (exact[Kick][0], Kick), given (exact[Snare][0], Snare), given (exact[HatC][0], HatC), given (exact[HatO][0], HatO), given (exact[Crash][0], Crash) };
+                auto s2 = score (truth, HitDetector::pick (HitDetector::analyse (audio, ref, {}), ps));
+                std::printf ("    with the real one-shots: hatC tp %d fp %d fn %d\n", s2[HatC].tp, s2[HatC].fp, s2[HatC].fn);
+            }
+            if (std::getenv ("HT_FIND")) std::printf ("    hatC tp %d fp %d fn %d  kick tp %d fp %d fn %d\n", sc[HatC].tp, sc[HatC].fp, sc[HatC].fn, sc[Kick].tp, sc[Kick].fp, sc[Kick].fn);
+        }
+        std::printf ("  kick %.2f  snare %.2f  hat %.2f (F1 using only sounds found in the loop)\n", f1k / runs, f1s / runs, f1h / runs);
+        check (kindsOk >= runs - 1, "kick, snare and hat found and named in the loop (" + juce::String (kindsOk) + "/" + juce::String (runs) + ")");
+        check (f1k / runs > 0.85 && f1s / runs > 0.85 && f1h / runs > 0.75, "detection with the found kit: kick/snare F1 > 0.85, hat > 0.75");
     }
 
     std::printf (failures == 0 ? "\nALL PASSED\n" : "\n%d FAILED\n", failures);

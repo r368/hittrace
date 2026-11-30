@@ -108,8 +108,26 @@ namespace ht
             int    velocity = 100;
             float  db = 0.0f;
             float  confidence = 0.0f;   // 0..1
+            bool   manual = false;      // added or changed by hand
         };
 
         static std::vector<Hit> pick (const Analysis& a, const PickSettings& s);
+
+        // ---- building a kit from the loop itself
+        // Cuts the loop at every hit, groups hits that sound alike, drops groups that are just two
+        // other sounds played together, and returns the cleanest example of each group, with a
+        // guess at what drum it is. For when you don't have the one-shots.
+        enum class Kind { Kick, Snare, HatClosed, HatOpen, Tom, Cymbal, Other };
+        struct FoundSound
+        {
+            std::vector<float> mono;   // analysisRate
+            Kind kind = Kind::Other;
+            int count = 0;             // how many hits sounded like this
+            float pitchHz = 0.0f;      // strongest low band (orders toms)
+            bool  primary = false;     // the cleanest sound of its kind (others may have a second drum in them)
+            int   bandwidth = 0;       // bands within 30 dB of its loudest band
+        };
+        static std::vector<FoundSound> findSounds (const std::vector<float>& loopMono, int maxSounds = 10);
+        static juce::String kindName (Kind k);
     };
 }

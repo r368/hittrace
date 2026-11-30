@@ -3,6 +3,8 @@
 #include <cmath>
 #include <map>
 #include <numeric>
+#include <cstdio>
+#include <cstdlib>
 
 namespace ht
 {
@@ -672,6 +674,399 @@ namespace ht
             const float v = (float) hi - below / dyn * (float) (hi - lo);
             h.velocity = juce::jlimit (lo, hi, (int) std::lround (v));
         }
+        return out;
+    }
+}
+
+// ============================================================================ find sounds
+namespace ht
+{
+
+    namespace
+    {
+        // A sound cut short by the next hit (a kick with a hat a 16th later) would teach the
+        // detector a kick with no tail, and the tail then looks like a new hit. So when the cut
+        // sound is still ringing, carry it on: repeat its last bit back and forth (no clicks,
+        // same tone) and keep fading at the rate it was already fading.
+        void extendTail (std::vector<float>& x)
+        {
+            constexpr int block = 256;
+            const int nb = (int) x.size() / block;
+            if (nb < 6) return;
+            std::vector<double> db ((size_t) nb);
+            for (int b = 0; b < nb; ++b)
+            {
+                double e = 0.0;
+                for (int i = 0; i < block; ++i) { const double v = x[(size_t) (b * block + i)]; e += v * v; }
+                db[(size_t) b] = 10.0 * std::log10 (e / block + 1.0e-12);
+            }
+            const int pk = (int) (std::max_element (db.begin(), db.end()) - db.begin());
+            const double endDb = db[(size_t) nb - 1];
+            if (endDb < db[(size_t) pk] - 40.0 || nb - pk < 4) return;
+
+            // slope (dB per block) over the part after the peak
+            const int a = pk + 1, n = nb - a;
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            for (int b = a; b < nb; ++b) { sx += b; sy += db[(size_t) b]; sxx += (double) b * b; sxy += b * db[(size_t) b]; }
+            double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx + 1.0e-12);
+            slope = juce::jlimit (-6.0, -0.15, slope);
+
+            const int seg = juce::jmin ((int) x.size() / 3, (int) (0.03 * analysisRate));
+            const std::vector<float> tail (x.end() - seg, x.end());
+            const double needDb = endDb - (db[(size_t) pk] - 60.0);
+            const int extra = juce::jmin ((int) (1.5 * analysisRate), (int) (needDb / -slope * block));
+            const double perSample = std::pow (10.0, slope / block / 20.0);
+            double g = 1.0;
+            x.reserve (x.size() + (size_t) extra);
+            for (int i = 0; i < extra; ++i)
+            {
+                const int k = i % (2 * seg);
+                const float v = k < seg ? tail[(size_t) (seg - 1 - k)] : tail[(size_t) (k - seg)];
+                g *= perSample;
+                x.push_back ((float) (v * g));
+            }
+        }
+    }
+    juce::String HitDetector::kindName (Kind k)
+    {
+        switch (k)
+        {
+            case Kind::Kick:      return "kick";
+            case Kind::Snare:     return "snare";
+            case Kind::HatClosed: return "closed hat";
+            case Kind::HatOpen:   return "open hat";
+            case Kind::Tom:       return "tom";
+            case Kind::Cymbal:    return "cymbal";
+            case Kind::Other:     break;
+        }
+        return "sound";
+    }
+
+    std::vector<HitDetector::FoundSound> HitDetector::findSounds (const std::vector<float>& loopMono, int maxSounds)
+    {
+        std::vector<FoundSound> out;
+        if (loopMono.size() < (size_t) analysisRate / 4)
+            return out;
+
+        const auto x = padded (loopMono);
+        const auto V = Spectrogram::compute (x);
+        const auto flux = V.flux();
+        const auto cands = findCandidates (flux);
+        if (cands.empty()) return out;
+
+        float maxF = 0.0f;
+        for (int c : cands) maxF = std::max (maxF, flux[(size_t) c]);
+
+        struct Seg
+        {
+            int frame = 0, start = 0, end = 0;     // samples in x
+            std::vector<double> feat;               // level-free spectral shape
+            std::vector<double> attack;             // linear attack spectrum
+            double loud = 0.0, gap = 0.0;
+            double bleed = 0.0;                     // how much of something else is still ringing under it
+            int bandwidth = 0;                      // bands within 30 dB of its loudest (more = something else hit too)
+        };
+        std::vector<Seg> segs;
+        const int n = (int) x.size();
+
+        for (size_t ci = 0; ci < cands.size(); ++ci)
+        {
+            const int c = cands[ci];
+            if (flux[(size_t) c] < 0.08f * maxF) continue;
+
+            // Precise start: the biggest jump in short-term level near the onset frame. A jump
+            // (not a level) so the tail of whatever played before doesn't fool it.
+            constexpr int blk = 64;
+            const int w0 = juce::jmax (padSamples, c * hopSize - 3 * fftSize / 4), w1 = juce::jmin (n - blk, c * hopSize + hopSize);
+            if (w1 - w0 < 4 * blk) continue;
+            std::vector<double> e;
+            double eMax = 0.0;
+            for (int i = w0; i + blk <= w1 + blk; i += blk / 2)
+            {
+                double v = 0.0;
+                for (int k = 0; k < blk; ++k) { const double q = x[(size_t) (i + k)]; v += q * q; }
+                e.push_back (v);
+                eMax = std::max (eMax, v);
+            }
+            int jumpAt = 0;
+            double bestJump = 0.0;
+            for (size_t k = 2; k < e.size(); ++k)
+            {
+                if (e[k] < 0.02 * eMax) continue;
+                const double jump = e[k] / (e[k - 2] + 1.0e-4 * eMax);
+                if (jump > bestJump) { bestJump = jump; jumpAt = (int) k; }
+            }
+            int start = juce::jmax (padSamples, w0 + (jumpAt - 2) * (blk / 2));
+            int end = juce::jmin (n - fftSize, start + (int) (0.8 * analysisRate));
+            if (ci + 1 < cands.size())
+                end = juce::jmin (end, (cands[ci + 1] - 2) * hopSize);
+            if (end - start < (int) (0.05 * analysisRate)) continue;
+
+            Seg s;
+            s.frame = c;
+            s.start = start;
+            s.end = end;
+            s.gap = (end - start) / analysisRate;
+            s.attack.assign (numBands, 0.0);
+            std::vector<double> body (numBands, 0.0);
+            for (int t = c - 1; t <= c + 2 && t < V.frames; ++t)
+                for (int b = 0; b < numBands; ++b) s.attack[(size_t) b] += V.at (t, b);
+            for (int t = c + 3; t <= c + 10 && t < V.frames; ++t)
+                for (int b = 0; b < numBands; ++b) body[(size_t) b] += V.at (t, b);
+            // Only what is new: take away what was already ringing (a kick's tail under a hat
+            // would otherwise make the hat look like a kick).
+            for (int b = 0; b < numBands; ++b)
+            {
+                double pre = 0.0;
+                for (int t = juce::jmax (0, c - 6); t <= c - 4; ++t) pre = std::max (pre, (double) V.at (t, b));
+                s.attack[(size_t) b] = std::max (0.0, s.attack[(size_t) b] - 4.0 * pre);
+                body[(size_t) b] = std::max (0.0, body[(size_t) b] - 8.0 * 0.7 * pre);
+            }
+            for (int b = 0; b < numBands; ++b) s.loud += s.attack[(size_t) b];
+            {
+                double mx = 0.0;
+                for (auto v : s.attack) mx = std::max (mx, v);
+                for (auto v : s.attack) if (v > 0.0316 * mx) ++s.bandwidth;
+            }
+            {
+                // Sound already there just before this hit, per band, relative to the hit itself.
+                double pre = 0.0, worst = 0.0;
+                for (int b = 0; b < numBands; ++b)
+                {
+                    double p = 0.0;
+                    for (int t = juce::jmax (0, c - 6); t <= c - 4; ++t) p = std::max (p, (double) V.at (t, b));
+                    const double hit = s.attack[(size_t) b] / 4.0 + 1.0e-9;
+                    pre += p;
+                    worst = std::max (worst, std::min (1.0, p / hit) * (p / (s.loud / 4.0 + 1.0e-9)));
+                }
+                s.bleed = pre / (s.loud / 4.0 + 1.0e-9) + 4.0 * worst;
+            }
+
+            auto shape = [] (const std::vector<double>& v)
+            {
+                std::vector<double> l (v.size());
+                double mean = 0.0, mx = 0.0;
+                for (auto e : v) mx = std::max (mx, e);
+                const double fl = 0.003 * mx + 1.0e-9;   // bands 50 dB down all count as "nothing"
+                for (size_t i = 0; i < v.size(); ++i) { l[i] = std::log (v[i] + fl); mean += l[i]; }
+                mean /= (double) v.size();
+                for (auto& e : l) e -= mean;
+                return l;
+            };
+            s.feat = shape (s.attack);
+            const auto bs = shape (body);
+            for (auto v : bs) s.feat.push_back (0.5 * v);
+            segs.push_back (std::move (s));
+        }
+        if (segs.empty()) return out;
+
+        // Average-linkage clustering on spectral shape.
+        const int S = (int) segs.size();
+        auto dist = [&] (const Seg& a, const Seg& b)
+        {
+            double d = 0.0;
+            for (size_t i = 0; i < a.feat.size(); ++i) { const double e = a.feat[i] - b.feat[i]; d += e * e; }
+            return std::sqrt (d / (double) a.feat.size());
+        };
+        std::vector<std::vector<double>> D ((size_t) S, std::vector<double> ((size_t) S, 0.0));
+        for (int i = 0; i < S; ++i)
+            for (int j = i + 1; j < S; ++j)
+                D[(size_t) i][(size_t) j] = D[(size_t) j][(size_t) i] = dist (segs[(size_t) i], segs[(size_t) j]);
+
+        std::vector<std::vector<int>> clusters;
+        for (int i = 0; i < S; ++i) clusters.push_back ({ i });
+        const double threshold = 0.9;
+        for (;;)
+        {
+            double best = 1.0e9;
+            int bi = -1, bj = -1;
+            for (size_t i = 0; i < clusters.size(); ++i)
+                for (size_t j = i + 1; j < clusters.size(); ++j)
+                {
+                    double sum = 0.0;
+                    for (int a : clusters[i]) for (int b : clusters[j]) sum += D[(size_t) a][(size_t) b];
+                    const double avg = sum / (double) (clusters[i].size() * clusters[j].size());
+                    if (avg < best) { best = avg; bi = (int) i; bj = (int) j; }
+                }
+            if (bi < 0 || best > threshold) break;
+            auto& A = clusters[(size_t) bi];
+            A.insert (A.end(), clusters[(size_t) bj].begin(), clusters[(size_t) bj].end());
+            clusters.erase (clusters.begin() + bj);
+        }
+
+        // Mean attack spectrum per cluster (level-normalised).
+        auto meanAttack = [&] (const std::vector<int>& cl)
+        {
+            std::vector<double> m (numBands, 0.0);
+            for (int i : cl)
+            {
+                const auto& a = segs[(size_t) i].attack;
+                double s = 0.0;
+                for (auto v : a) s += v;
+                for (int b = 0; b < numBands; ++b) m[(size_t) b] += a[(size_t) b] / (s + 1.0e-12);
+            }
+            return m;
+        };
+        // Keep groups seen at least twice (or loud one-offs like a crash).
+        double loudest = 0.0;
+        for (auto& s : segs) loudest = std::max (loudest, s.loud);
+        std::vector<std::vector<int>> keep;
+        for (auto& cl : clusters)
+        {
+            double l = 0.0;
+            for (int i : cl) l = std::max (l, segs[(size_t) i].loud);
+            if (cl.size() >= 2 || l > 0.5 * loudest) keep.push_back (cl);
+        }
+        std::sort (keep.begin(), keep.end(), [] (const auto& a, const auto& b) { return a.size() > b.size(); });
+
+        // Drop groups that are two other groups played together (kick + hat).
+        std::vector<std::vector<double>> spec;
+        for (auto& cl : keep) spec.push_back (meanAttack (cl));
+        std::vector<bool> combo (keep.size(), false);
+        for (size_t i = 0; i < keep.size(); ++i)
+            for (size_t j = 0; j < keep.size() && ! combo[i]; ++j)
+                for (size_t k = j + 1; k < keep.size() && ! combo[i]; ++k)
+                {
+                    if (j == i || k == i || combo[j] || combo[k]) continue;
+                    // Fit Si ~ a*Sj + b*Sk band by band in relative terms (a quiet hat on top of a
+                    // kick only shows in the top bands, so plain least squares would never see it).
+                    const auto& si = spec[i]; const auto& sj = spec[j]; const auto& sk = spec[k];
+                    double mx = 0.0;
+                    for (auto v : si) mx = std::max (mx, v);
+                    double jj = 0, kk = 0, jk = 0, ij = 0, ik = 0;
+                    std::vector<double> w (numBands);
+                    for (int b = 0; b < numBands; ++b)
+                    {
+                        const double wb = 1.0 / (si[(size_t) b] + 1.0e-3 * mx);
+                        w[(size_t) b] = wb;
+                        const double xj = sj[(size_t) b] * wb, xk = sk[(size_t) b] * wb, y = si[(size_t) b] * wb;
+                        jj += xj * xj; kk += xk * xk; jk += xj * xk; ij += y * xj; ik += y * xk;
+                    }
+                    const double det = jj * kk - jk * jk;
+                    if (det <= 1.0e-12) continue;
+                    const double a = (ij * kk - ik * jk) / det, bb = (ik * jj - ij * jk) / det;
+                    if (a <= 0.0 || bb <= 0.0) continue;
+                    auto relRes = [&] (double ca, double cb)
+                    {
+                        double r = 0.0;
+                        for (int b = 0; b < numBands; ++b)
+                        {
+                            const double e = (ca * sj[(size_t) b] + cb * sk[(size_t) b] - si[(size_t) b]) * w[(size_t) b];
+                            r += e * e;
+                        }
+                        return std::sqrt (r / numBands);
+                    };
+                    const double pair = relRes (a, bb);
+                    const double single = std::min (relRes (ij / jj, 0.0), relRes (0.0, ik / kk));
+                    int jBands = 0, kBands = 0;
+                    for (int b = 0; b < numBands; ++b)
+                    {
+                        const double pj = a * sj[(size_t) b], pk = bb * sk[(size_t) b];
+                        if (pj > 1.5 * pk) ++jBands;
+                        if (pk > 1.5 * pj) ++kBands;
+                    }
+                    if (pair < 0.3 && pair < 0.5 * single && jBands >= 3 && kBands >= 3)
+                        combo[i] = true;
+                }
+
+        // Representative of each group: loud and with room after it.
+        const auto centre = [] (int band) { return bandCentreHz (band); };
+        for (size_t ci = 0; ci < keep.size() && (int) out.size() < maxSounds; ++ci)
+        {
+            if (combo[ci]) continue;
+            const auto& cl = keep[ci];
+            int rep = cl.front();
+            double best = -1.0;
+            int narrowest = numBands;
+            for (int i : cl) narrowest = std::min (narrowest, segs[(size_t) i].bandwidth);
+            for (int i : cl)
+            {
+                const auto& s = segs[(size_t) i];
+                // loud, room after it, nothing ringing under it, nothing else hit with it
+                const double score = std::sqrt (s.loud) * std::min (s.gap, 0.4) / (1.0 + 20.0 * s.bleed)
+                                   * std::pow (0.8, s.bandwidth - narrowest);
+                if (score > best) { best = score; rep = i; }
+            }
+            const auto& s = segs[(size_t) rep];
+
+            FoundSound f;
+            f.count = (int) cl.size();
+            f.mono.assign (x.begin() + s.start, x.begin() + s.end);
+            extendTail (f.mono);
+            const int fade = juce::jmin ((int) f.mono.size() / 4, (int) (0.006 * analysisRate));
+            for (int i = 0; i < fade; ++i) f.mono[f.mono.size() - 1 - (size_t) i] *= (float) i / (float) fade;
+
+            // What is it? Energy split by frequency, and how long it rings.
+            const auto& m = spec[ci];
+            double low = 0, lowMid = 0, mid = 0, high = 0, lowPeak = 0;
+            for (int b = 0; b < numBands; ++b)
+            {
+                const double hz = centre (b), v = m[(size_t) b];
+                if (hz < 150.0) { low += v; if (v > lowPeak) { lowPeak = v; f.pitchHz = (float) hz; } }
+                else if (hz < 500.0) lowMid += v;
+                else if (hz < 5000.0) mid += v;
+                else high += v;
+            }
+            {
+                double mxb = 0.0;
+                for (auto v : m) mxb = std::max (mxb, v);
+                for (auto v : m) if (v > 0.0316 * mxb) ++f.bandwidth;
+            }
+            const double tot = low + lowMid + mid + high + 1.0e-12;
+            low /= tot; lowMid /= tot; mid /= tot; high /= tot;
+
+            // Ring time, per hit of this group (median): how long its new sound stays within
+            // 20 dB of its peak. Hats are timed on the top bands only, so a kick ringing
+            // underneath doesn't make a closed hat look open.
+            auto ringOf = [&] (const Seg& sg, bool topOnly)
+            {
+                int b0 = 0;
+                if (topOnly) while (b0 < numBands - 1 && centre (b0) < 4000.0) ++b0;
+                std::vector<double> pre ((size_t) numBands, 0.0);
+                for (int b = b0; b < numBands; ++b)
+                    for (int t = juce::jmax (0, sg.frame - 6); t <= sg.frame - 4; ++t) pre[(size_t) b] = std::max (pre[(size_t) b], (double) V.at (t, b));
+                const int a0 = sg.frame - 1, a1 = juce::jmin (V.frames, sg.end / hopSize);
+                double pkE = 0.0; int r = 0;
+                std::vector<double> e ((size_t) juce::jmax (0, a1 - a0), 0.0);
+                for (int t = a0; t < a1; ++t)
+                {
+                    double v = 0.0;
+                    for (int b = b0; b < numBands; ++b) v += std::max (0.0, (double) V.at (t, b) - pre[(size_t) b]);
+                    e[(size_t) (t - a0)] = v;
+                    pkE = std::max (pkE, v);
+                }
+                for (size_t t = 0; t < e.size(); ++t) if (e[t] > pkE * 0.1) r = (int) t;
+                return r / framesPerSecond;
+            };
+            auto medianRing = [&] (bool topOnly)
+            {
+                std::vector<double> r;
+                for (int i : cl) r.push_back (ringOf (segs[(size_t) i], topOnly));
+                std::nth_element (r.begin(), r.begin() + (long) r.size() / 2, r.end());
+                return r[r.size() / 2];
+            };
+            const double ringSec = medianRing (high > 0.5);
+
+            if (high > 0.5)
+                f.kind = ringSec < 0.1 ? Kind::HatClosed : (ringSec < 0.5 && s.gap < 0.7 ? Kind::HatOpen : Kind::Cymbal);
+            else if (low > 0.4 && low > lowMid)
+                f.kind = Kind::Kick;
+            else if (low + lowMid > 0.55 && mid + high < 0.35)
+                f.kind = Kind::Tom;
+            else
+                f.kind = Kind::Snare;
+            out.push_back (std::move (f));
+        }
+
+        // Cleanest of each kind first: a kick with a hat on top covers more bands than a kick alone.
+        std::stable_sort (out.begin(), out.end(), [] (const FoundSound& a, const FoundSound& b)
+        {
+            if (a.kind != b.kind) return (int) a.kind < (int) b.kind;
+            // narrower is cleaner, but a sound heard many times beats a one-off
+            return a.bandwidth - 4.0 * std::log2 ((double) a.count) < b.bandwidth - 4.0 * std::log2 ((double) b.count);
+        });
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i].primary = i == 0 || out[i].kind != out[i - 1].kind;
         return out;
     }
 }

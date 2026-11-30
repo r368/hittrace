@@ -96,6 +96,8 @@ namespace ht
             n.drum = h.drum;
             n.sample = h.sample;
             n.velocity = h.velocity;
+            n.confidence = h.confidence;
+            n.manual = h.manual;
             n.beat = s.startBeatOffset + (h.seconds - clip.startSeconds) / beatSec;
             if (s.grid > 0)
             {

@@ -51,11 +51,23 @@ namespace ht
         bool  otherInstruments = false;
         int   grid = 4;                 // ClipSettings::grid
         float strength = 1.0f;
-        int   tempoMode = 0;            // 0 detect, 1 DAW tempo, 2 typed
+        int   tempoMode = 0;            // 0 the loop's own tempo (warped clip), 1 the DAW's tempo (unwarped clip), 2 typed
         double manualBpm = 120.0;
-        bool  startAtFirstHit = true;
+        bool  startAtFirstHit = false;  // off: MIDI starts where the audio file starts, so the two line up
         int   mapIndex = 0;
         int   previewSource = 2;        // 0 original, 1 detected, 2 both
+    };
+
+    // A change made by hand on the timeline. Kept apart from the detection, so changing
+    // Sensitivity or the kit keeps your fixes.
+    struct HitEdit
+    {
+        enum Type { Remove, Add, Velocity };
+        Type type = Remove;
+        double seconds = 0.0;    // in the audio
+        int lane = 0;
+        int velocity = 100;
+        int group = 0;           // edits made by one action undo together
     };
 }
 
@@ -120,8 +132,24 @@ public:
     double hostBpm() const { return lastHostBpm.load(); }
     int hitsOnLane (int lane) const;
 
+    // ---- fixing hits by hand
+    void removeHit (double seconds, int lane);
+    void addHit (double seconds, int lane, int velocity);
+    void setHitVelocity (double seconds, int lane, int velocity);
+    void moveHitToLane (double seconds, int lane, int newLane, int velocity);
+    bool canUndo() const { return ! edits.empty(); }
+    void undoEdit();
+    void clearEdits();
+    int  numEdits() const { return (int) edits.size(); }
+
+    // ---- building the kit from the loop
+    juce::String findSoundsInLoop();     // summary text
+
     // ---- output
     const std::vector<gv::DrumMap>& getMaps() const { return maps; }
+    // The hits played with your samples, lined up like the MIDI: one mix, or one file per drum.
+    juce::StringArray renderAudioToTemp (bool stems) const;   // file paths
+    juce::File lastFolder;               // where the last file came from (file dialogs start there)
     juce::String importMap (const juce::File& f);
     int outputNoteFor (int lane) const;
     juce::File writeMidiToTemp() const;
@@ -133,7 +161,8 @@ public:
     bool isPreviewPlaying() const { return previewPlaying.load(); }
     double previewSeconds() const;        // position in the loop (seconds)
     void audition (int sampleIndex, float gain = 0.8f);
-    void auditionLane (int lane);
+    void auditionLane (int lane, float gain = 0.8f);   // plays the sample whose range holds this loudness
+    void seekPreview (double seconds);
 
     juce::AudioFormatManager& getFormats() { return formats; }
 
@@ -149,6 +178,12 @@ private:
     bool readAudio (const juce::File& f, double maxSeconds, juce::AudioBuffer<float>& out, double& sr, juce::String& err);
     juce::ValueTree kitTree() const;
     void restoreKit (const juce::ValueTree& kit);
+
+    void applyEdits();
+    void pushEdit (ht::HitEdit e, bool newGroup = true);
+
+    std::vector<ht::HitEdit> edits;
+    int editGroup = 0;
 
     juce::AudioFormatManager formats;
     std::vector<std::unique_ptr<ht::KitSample>> samples;

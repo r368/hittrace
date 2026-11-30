@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <map>
 
 using namespace ht;
 
@@ -260,6 +261,7 @@ juce::String HitTraceProcessor::addSampleFile (const juce::File& f, int lane, bo
         return err;
     s->name = f.getFileNameWithoutExtension();
     s->file = f;
+    if (guessLane) lastFolder = f.getParentDirectory();
     s->mono = toAnalysisMono (s->audio, s->sampleRate);
     s->peak = s->audio.getMagnitude (0, s->audio.getNumSamples());
     if (s->peak < 1.0e-4f)
@@ -400,6 +402,8 @@ juce::String HitTraceProcessor::loadLoopFile (const juce::File& f)
     l->mono = toAnalysisMono (l->audio, l->sampleRate);
     loop = std::move (l);
     loopAtHost.reset();
+    edits.clear();
+    lastFolder = f.getParentDirectory();
     setPreviewPlaying (false);
     requestAnalysis();
     sendChangeMessage();
@@ -409,6 +413,7 @@ juce::String HitTraceProcessor::loadLoopFile (const juce::File& f)
 void HitTraceProcessor::clearLoop()
 {
     loop.reset();
+    edits.clear();
     loopAtHost.reset();
     setPreviewPlaying (false);
     analysis = {};
@@ -506,6 +511,7 @@ void HitTraceProcessor::handleAsyncUpdate()
             l->mono = toAnalysisMono (l->audio, l->sampleRate);
             loop = std::move (l);
             loopAtHost.reset();
+            edits.clear();
             requestAnalysis();
         }
     }
@@ -545,6 +551,7 @@ void HitTraceProcessor::repick()
     hits = HitDetector::pick (analysis, ps);
     hits.erase (std::remove_if (hits.begin(), hits.end(), [] (const HitDetector::Hit& h) { return h.drum < 0 || h.drum >= gv::numLanes; }),
                 hits.end());
+    applyEdits();
 
     ClipSettings cs;
     cs.grid = settings.grid;
@@ -568,6 +575,10 @@ void HitTraceProcessor::repick()
     for (auto& [lane, c] : counts) parts.add (juce::String (c) + " " + gv::laneName ((gv::Lane) lane).toLowerCase());
     status = clip.notes.empty() ? juce::String ("No hits found. Check the kit, or turn Sensitivity up.")
                                 : juce::String ((int) clip.notes.size()) + " hits: " + parts.joinIntoString (", ");
+    if (! clip.notes.empty() && loop->captured && loop->captureBpm > 0.0)
+        status << ". Drop the MIDI at bar " << (int) std::floor (loop->capturePpq / loop->beatsPerBar) + 1 << " to line up with the song";
+    if (! edits.empty())
+        status << " (" << (int) edits.size() << (edits.size() == 1 ? " fix" : " fixes") << " by hand)";
 
     rebuildPreview();
     sendChangeMessage();
@@ -657,10 +668,22 @@ void HitTraceProcessor::audition (int index, float gain)
     auditionGain = gain;
 }
 
-void HitTraceProcessor::auditionLane (int lane)
+void HitTraceProcessor::auditionLane (int lane, float gain)
 {
     const auto on = samplesOnLane (lane);
-    if (! on.empty()) audition (on.back());
+    if (on.empty()) return;
+    const int vel = juce::roundToInt (gain * 127.0f);
+    int pick = on.back();
+    for (int i : on)
+        if (vel >= samples[(size_t) i]->velLo && vel <= samples[(size_t) i]->velHi) { pick = i; break; }
+    audition (pick, juce::jlimit (0.05f, 1.0f, gain * gain));
+}
+
+void HitTraceProcessor::seekPreview (double seconds)
+{
+    const juce::SpinLock::ScopedLockType sl (previewLock);
+    previewPos = juce::jmax (0, (int) (seconds * hostRate));
+    previewPosPublic = previewPos;
 }
 
 // ============================================================================ output
@@ -737,7 +760,22 @@ void HitTraceProcessor::getStateInformation (juce::MemoryBlock& dest)
     st.appendChild (m, nullptr);
 
     if (loop != nullptr && ! loop->captured)
-        st.appendChild (juce::ValueTree ("Loop").setProperty ("file", loop->file.getFullPathName(), nullptr), nullptr);
+    {
+        juce::ValueTree lt ("Loop");
+        lt.setProperty ("file", loop->file.getFullPathName(), nullptr);
+        for (auto& e : edits)
+        {
+            juce::ValueTree et ("Edit");
+            et.setProperty ("type", (int) e.type, nullptr);
+            et.setProperty ("sec", e.seconds, nullptr);
+            et.setProperty ("lane", e.lane, nullptr);
+            et.setProperty ("vel", e.velocity, nullptr);
+            et.setProperty ("group", e.group, nullptr);
+            lt.appendChild (et, nullptr);
+        }
+        st.appendChild (lt, nullptr);
+    }
+    st.setProperty ("folder", lastFolder.getFullPathName(), nullptr);
 
     if (auto xml = st.createXml())
         copyXmlToBinary (*xml, dest);
@@ -761,7 +799,7 @@ void HitTraceProcessor::setStateInformation (const void* data, int size)
     n.strength = (float) s.getProperty ("strength", 1.0f);
     n.tempoMode = (int) s.getProperty ("tempoMode", 0);
     n.manualBpm = (double) s.getProperty ("bpm", 120.0);
-    n.startAtFirstHit = (bool) s.getProperty ("firstHit", true);
+    n.startAtFirstHit = (bool) s.getProperty ("firstHit", false);
     n.previewSource = (int) s.getProperty ("preview", 2);
 
     maps.resize (2);
@@ -776,10 +814,299 @@ void HitTraceProcessor::setStateInformation (const void* data, int size)
     restoreKit (st.getChildWithName ("Kit"));
     const auto lt = st.getChildWithName ("Loop");
     if (lt.isValid() && juce::File (lt["file"].toString()).existsAsFile())
+    {
         loadLoopFile (juce::File (lt["file"].toString()));
+        for (auto et : lt)
+        {
+            HitEdit e;
+            e.type = (HitEdit::Type) juce::jlimit (0, 2, (int) et["type"]);
+            e.seconds = (double) et["sec"];
+            e.lane = (int) et["lane"];
+            e.velocity = (int) et["vel"];
+            e.group = (int) et["group"];
+            editGroup = juce::jmax (editGroup, e.group);
+            edits.push_back (e);
+        }
+    }
     else
         requestAnalysis();
+    if (st.hasProperty ("folder")) lastFolder = juce::File (st["folder"].toString());
     sendChangeMessage();
+}
+
+// ============================================================================ hand edits
+namespace
+{
+    constexpr double editMatchSeconds = 0.025;
+}
+
+void HitTraceProcessor::pushEdit (HitEdit e, bool newGroup)
+{
+    if (newGroup) ++editGroup;
+    e.group = editGroup;
+    edits.push_back (e);
+}
+
+void HitTraceProcessor::removeHit (double seconds, int lane)
+{
+    // Removing a hit you added yourself just takes that edit back out.
+    for (auto it = edits.rbegin(); it != edits.rend(); ++it)
+        if (it->type == HitEdit::Add && it->lane == lane && std::abs (it->seconds - seconds) < editMatchSeconds)
+        {
+            HitEdit e = *it;
+            e.type = HitEdit::Remove;
+            pushEdit (e);
+            repick();
+            return;
+        }
+    HitEdit e;
+    e.type = HitEdit::Remove;
+    e.seconds = seconds;
+    e.lane = lane;
+    pushEdit (e);
+    repick();
+}
+
+void HitTraceProcessor::addHit (double seconds, int lane, int velocity)
+{
+    HitEdit e;
+    e.type = HitEdit::Add;
+    e.seconds = juce::jmax (0.0, seconds);
+    e.lane = lane;
+    e.velocity = juce::jlimit (1, 127, velocity);
+    pushEdit (e);
+    repick();
+}
+
+void HitTraceProcessor::setHitVelocity (double seconds, int lane, int velocity)
+{
+    HitEdit e;
+    e.type = HitEdit::Velocity;
+    e.seconds = seconds;
+    e.lane = lane;
+    e.velocity = juce::jlimit (1, 127, velocity);
+    // dragging sends many changes: keep only the last one of a drag as one undo step
+    if (! edits.empty() && edits.back().type == HitEdit::Velocity && edits.back().lane == lane
+        && std::abs (edits.back().seconds - seconds) < 1.0e-9)
+        edits.back().velocity = e.velocity;
+    else
+        pushEdit (e);
+    repick();
+}
+
+void HitTraceProcessor::moveHitToLane (double seconds, int lane, int newLane, int velocity)
+{
+    if (lane == newLane) return;
+    HitEdit r;
+    r.type = HitEdit::Remove;
+    r.seconds = seconds;
+    r.lane = lane;
+    pushEdit (r);
+    HitEdit a;
+    a.type = HitEdit::Add;
+    a.seconds = seconds;
+    a.lane = newLane;
+    a.velocity = velocity;
+    pushEdit (a, false);
+    repick();
+}
+
+void HitTraceProcessor::undoEdit()
+{
+    if (edits.empty()) return;
+    const int g = edits.back().group;
+    while (! edits.empty() && edits.back().group == g) edits.pop_back();
+    repick();
+}
+
+void HitTraceProcessor::clearEdits()
+{
+    edits.clear();
+    repick();
+}
+
+void HitTraceProcessor::applyEdits()
+{
+    for (auto& e : edits)
+    {
+        auto match = [&] (const HitDetector::Hit& h) { return h.drum == e.lane && std::abs (h.seconds - e.seconds) < editMatchSeconds; };
+        switch (e.type)
+        {
+            case HitEdit::Remove:
+                hits.erase (std::remove_if (hits.begin(), hits.end(), match), hits.end());
+                break;
+            case HitEdit::Velocity:
+                for (auto& h : hits) if (match (h)) { h.velocity = e.velocity; h.manual = true; }
+                break;
+            case HitEdit::Add:
+            {
+                hits.erase (std::remove_if (hits.begin(), hits.end(), match), hits.end());
+                HitDetector::Hit h;
+                h.seconds = e.seconds;
+                h.drum = e.lane;
+                h.velocity = e.velocity;
+                h.confidence = 1.0f;
+                h.manual = true;
+                const auto on = samplesOnLane (e.lane);
+                h.sample = on.empty() ? -1 : on.front();
+                for (int i : on)   // the sample whose velocity range holds this velocity
+                    if (e.velocity >= samples[(size_t) i]->velLo && e.velocity <= samples[(size_t) i]->velHi) { h.sample = i; break; }
+                hits.push_back (h);
+                break;
+            }
+        }
+    }
+    std::sort (hits.begin(), hits.end(), [] (const auto& a, const auto& b) { return a.seconds < b.seconds; });
+}
+
+// ============================================================================ kit from the loop
+juce::String HitTraceProcessor::findSoundsInLoop()
+{
+    if (loop == nullptr || loop->mono.empty())
+        return "Load a loop first.";
+
+    // The first 40 seconds are plenty to hear every drum, and keep this quick.
+    std::vector<float> part (loop->mono.begin(), loop->mono.begin() + (long) juce::jmin (loop->mono.size(), (size_t) (40.0 * analysisRate)));
+    const auto found = HitDetector::findSounds (part, 12);
+    if (found.empty())
+        return "Couldn't hear separate drum hits in this loop.";
+
+    auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                   .getChildFile ("HitTrace").getChildFile ("Found sounds")
+                   .getChildFile (juce::File::createLegalFileName (loop->name));
+    dir.createDirectory();
+
+    // Toms: highest pitch is Tom 1.
+    std::vector<size_t> toms;
+    for (size_t i = 0; i < found.size(); ++i) if (found[i].kind == HitDetector::Kind::Tom) toms.push_back (i);
+    std::sort (toms.begin(), toms.end(), [&] (size_t a, size_t b) { return found[a].pitchHz > found[b].pitchHz; });
+
+    std::map<HitDetector::Kind, int> numbering;
+    int placed = 0, extra = 0;
+    juce::WavAudioFormat wav;
+    for (size_t i = 0; i < found.size(); ++i)
+    {
+        const auto& f = found[i];
+        const int n = ++numbering[f.kind];
+        auto name = HitDetector::kindName (f.kind);
+        name = name.substring (0, 1).toUpperCase() + name.substring (1) + (n > 1 ? " " + juce::String (n) : juce::String());
+        auto file = dir.getChildFile (name + ".wav");
+
+        juce::AudioBuffer<float> b (1, (int) f.mono.size());
+        b.copyFrom (0, 0, f.mono.data(), (int) f.mono.size());
+        file.deleteFile();
+        {
+            std::unique_ptr<juce::OutputStream> os (file.createOutputStream().release());
+            if (os == nullptr) continue;
+            auto opts = juce::AudioFormatWriterOptions{}.withSampleRate (analysisRate).withNumChannels (1).withBitsPerSample (24);
+            auto w = wav.createWriterFor (os, opts);
+            if (w == nullptr) continue;
+            w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+        }
+
+        int lane = laneNone;
+        using L = gv::Lane;
+        if (f.primary || f.kind == HitDetector::Kind::Tom)
+            switch (f.kind)
+            {
+                case HitDetector::Kind::Kick:      lane = (int) L::Kick; break;
+                case HitDetector::Kind::Snare:     lane = (int) L::Snare; break;
+                case HitDetector::Kind::HatClosed: lane = (int) L::HatClosed; break;
+                case HitDetector::Kind::HatOpen:   lane = (int) L::HatOpen; break;
+                case HitDetector::Kind::Cymbal:    lane = (int) L::Crash1; break;
+                case HitDetector::Kind::Tom:
+                {
+                    const auto pos = (int) (std::find (toms.begin(), toms.end(), i) - toms.begin());
+                    if (pos < 4) lane = (int) L::Tom1 + pos;
+                    break;
+                }
+                case HitDetector::Kind::Other:     break;
+            }
+        // don't stack on a drum that already has your own sample
+        if (lane >= 0 && ! samplesOnLane (lane).empty()) lane = laneNone;
+
+        if (addSampleFile (file, lane, false).isEmpty())
+        {
+            samples.back()->name = name + " (from loop)";
+            if (lane >= 0) ++placed; else ++extra;
+        }
+    }
+    lastFolder = dir;
+    requestAnalysis();
+    sendChangeMessage();
+    juce::String msg;
+    msg << "Found " << (placed + extra) << " sounds in the loop and put " << placed << " on the kit";
+    if (extra > 0) msg << ". The other " << extra << " are in the sample list: drag any onto a drum, or onto Ignore";
+    msg << ". Saved in Documents/HitTrace/Found sounds.";
+    return msg;
+}
+
+// ============================================================================ audio out
+juce::StringArray HitTraceProcessor::renderAudioToTemp (bool stems) const
+{
+    juce::StringArray out;
+    if (loop == nullptr || clip.notes.empty()) return out;
+
+    const double sr = loop->sampleRate;
+    const int len = loop->audio.getNumSamples();
+    auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("HitTrace");
+    dir.createDirectory();
+
+    // Resample each used sample to the loop's rate once.
+    std::map<int, juce::AudioBuffer<float>> res;
+    auto resampled = [&] (int idx) -> const juce::AudioBuffer<float>&
+    {
+        auto it = res.find (idx);
+        if (it != res.end()) return it->second;
+        const auto& s = *samples[(size_t) idx];
+        const double ratio = s.sampleRate / sr;
+        const int outLen = juce::jmax (1, (int) (s.audio.getNumSamples() / ratio));
+        juce::AudioBuffer<float> b (s.audio.getNumChannels(), outLen);
+        for (int c = 0; c < s.audio.getNumChannels(); ++c)
+        {
+            std::vector<float> src ((size_t) s.audio.getNumSamples() + 16, 0.0f);
+            std::copy (s.audio.getReadPointer (c), s.audio.getReadPointer (c) + s.audio.getNumSamples(), src.begin());
+            juce::LagrangeInterpolator li;
+            li.process (ratio, src.data(), b.getWritePointer (c), outLen);
+        }
+        return res.emplace (idx, std::move (b)).first->second;
+    };
+
+    std::map<int, juce::AudioBuffer<float>> buses;   // lane (or -1 for the mix) -> audio
+    for (auto& nn : clip.notes)
+    {
+        if (! juce::isPositiveAndBelow (nn.sample, (int) samples.size())) continue;
+        const int key = stems ? nn.drum : -1;
+        auto& bus = buses[key];
+        if (bus.getNumSamples() == 0) { bus.setSize (2, len); bus.clear(); }
+        const auto& smp = resampled (nn.sample);
+        const int at = (int) std::lround (clip.beatToSeconds (nn.beat) * sr);
+        if (at < 0 || at >= len) continue;
+        const float g = std::pow (nn.velocity / 127.0f, 2.0f);
+        const int take = juce::jmin (smp.getNumSamples(), len - at);
+        for (int c = 0; c < 2; ++c)
+            bus.addFrom (c, at, smp, juce::jmin (c, smp.getNumChannels() - 1), 0, take, g);
+    }
+
+    juce::WavAudioFormat wav;
+    const auto base = juce::File::createLegalFileName (loop->name);
+    for (auto& [lane, bus] : buses)
+    {
+        const float peak = bus.getMagnitude (0, bus.getNumSamples());
+        if (peak > 0.98f) bus.applyGain (0.98f / peak);   // never clip
+        auto name = base + (lane < 0 ? juce::String (" (HitTrace drums)") : " - " + gv::laneName ((gv::Lane) lane));
+        auto file = dir.getChildFile (juce::File::createLegalFileName (name) + ".wav");
+        file.deleteFile();
+        std::unique_ptr<juce::OutputStream> os (file.createOutputStream().release());
+        if (os == nullptr) continue;
+        auto opts = juce::AudioFormatWriterOptions{}.withSampleRate (sr).withNumChannels (2).withBitsPerSample (24);
+        auto w = wav.createWriterFor (os, opts);
+        if (w == nullptr) continue;
+        w->writeFromAudioSampleBuffer (bus, 0, bus.getNumSamples());
+        w.reset();
+        out.add (file.getFullPathName());
+    }
+    return out;
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new HitTraceProcessor(); }

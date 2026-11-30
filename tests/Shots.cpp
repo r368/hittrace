@@ -52,6 +52,35 @@ int main (int argc, char** argv)
     pump (200);
     snap ("02_loaded.png");
 
+    // fixes by hand
+    {
+        const auto before = proc->getClip().notes.size();
+        const auto first = proc->getClip().notes.front();
+        proc->removeHit (first.seconds, first.drum);
+        const auto afterRemove = proc->getClip().notes.size();
+        proc->addHit (proc->getClip().beatToSeconds (1.5), (int) L::Tom3, 90);
+        const auto afterAdd = proc->getClip().notes.size();
+        const auto n2 = proc->getClip().notes[3];
+        proc->setHitVelocity (n2.seconds, n2.drum, 7);
+        bool velOk = false;
+        for (auto& n : proc->getClip().notes) if (n.drum == n2.drum && std::abs (n.seconds - n2.seconds) < 1e-6) velOk = n.velocity == 7;
+        proc->moveHitToLane (n2.seconds, n2.drum, (int) L::Crash1, 64);
+        auto s = proc->getSettings(); s.sensitivity = 0.7f; proc->setSettings (s);   // fixes survive a re-pick
+        const auto afterSens = proc->getClip().notes.size();
+        std::printf ("edits: %d -> remove %d -> add %d, velocity set %d, after sensitivity change %d notes, %d edits\n",
+                     (int) before, (int) afterRemove, (int) afterAdd, (int) velOk, (int) afterSens, proc->numEdits());
+        proc->undoEdit();
+        std::printf ("after undo: %d edits\n", proc->numEdits());
+        s.sensitivity = 0.5f; proc->setSettings (s);
+    }
+    pump (200);
+    snap ("03_edited.png");
+
+    // audio out
+    const auto mix = proc->renderAudioToTemp (false);
+    const auto stems = proc->renderAudioToTemp (true);
+    std::printf ("audio: mix %d file(s), stems %d file(s): %s\n", mix.size(), stems.size(), stems.joinIntoString (" | ").toRawUTF8());
+
     // MIDI out
     const auto f = proc->writeMidiToTemp();
     std::printf ("midi: %s exists=%d\n", f.getFullPathName().toRawUTF8(), (int) f.existsAsFile());
@@ -62,7 +91,29 @@ int main (int argc, char** argv)
     auto p2 = std::make_unique<HitTraceProcessor>();
     p2->setStateInformation (mb.getData(), (int) mb.getSize());
     for (int i = 0; i < 100 && (p2->isAnalysing() || ! p2->hasResult()); ++i) pump (100);
-    std::printf ("restored: %d samples, %d notes\n", (int) p2->getSamples().size(), (int) p2->getClip().notes.size());
+    std::printf ("restored: %d samples, %d notes, %d edits (original %d notes)\n", (int) p2->getSamples().size(),
+                 (int) p2->getClip().notes.size(), p2->numEdits(), (int) proc->getClip().notes.size());
     ed.reset();
+
+    // no one-shots: find the sounds in the loop
+    {
+        auto p3 = std::make_unique<HitTraceProcessor>();
+        p3->prepareToPlay (44100.0, 512);
+        std::unique_ptr<juce::AudioProcessorEditor> ed3 (p3->createEditor());
+        p3->loadLoopFile (dir.getChildFile ("Loop 96bpm.wav"));
+        const auto msg = p3->findSoundsInLoop();
+        for (int i = 0; i < 100 && (p3->isAnalysing() || ! p3->hasResult()); ++i) pump (100);
+        pump (200);
+        std::printf ("find sounds: %s\n", msg.toRawUTF8());
+        for (auto& smp : p3->getSamples()) std::printf ("   %s -> %s\n", smp->name.toRawUTF8(), ht::laneLabel (smp->lane).toRawUTF8());
+        std::printf ("status: %s\n", p3->getStatus().toRawUTF8());
+        auto img = ed3->createComponentSnapshot (ed3->getLocalBounds(), true, 1.0f);
+        juce::PNGImageFormat png;
+        auto f3 = out.getChildFile ("04_found.png");
+        f3.deleteFile();
+        juce::FileOutputStream os (f3);
+        png.writeImageToStream (img, os);
+        ed3.reset();
+    }
     return 0;
 }

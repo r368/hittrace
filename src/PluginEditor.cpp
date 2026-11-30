@@ -45,24 +45,27 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     bin.onClear = [this] { proc.clearKit(); };
     bin.onSaveKit = [this]
     {
-        chooser = std::make_unique<juce::FileChooser> ("Save kit", juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
-                                                                       .getChildFile ("My kit.htkit"), "*.htkit");
+        chooser = std::make_unique<juce::FileChooser> ("Save kit", startFolder (juce::File::userDocumentsDirectory).getChildFile ("My kit.htkit"), "*.htkit");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
                               [this] (const juce::FileChooser& fc)
         {
             auto f = fc.getResult();
             if (f == juce::File()) return;
+            proc.lastFolder = f.getParentDirectory();
             if (! proc.saveKit (f.withFileExtension ("htkit"))) showError ("Couldn't save the kit there.");
         });
     };
     bin.onLoadKit = [this]
     {
-        chooser = std::make_unique<juce::FileChooser> ("Load kit", juce::File::getSpecialLocation (juce::File::userDocumentsDirectory), "*.htkit");
+        chooser = std::make_unique<juce::FileChooser> ("Load kit", startFolder (juce::File::userDocumentsDirectory), "*.htkit");
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this] (const juce::FileChooser& fc)
         {
             auto f = fc.getResult();
             if (f.existsAsFile())
+            {
+                proc.lastFolder = f.getParentDirectory();
                 if (auto err = proc.loadKit (f); err.isNotEmpty()) showError (err);
+            }
         });
     };
 
@@ -99,8 +102,23 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     };
 
     // ---- loop
-    for (auto* b : { &loadLoopButton, &captureButton, &clearLoopButton, &playButton, &saveMidiButton, &helpButton })
+    for (auto* b : { &loadLoopButton, &captureButton, &clearLoopButton, &playButton, &saveMidiButton, &helpButton,
+                     &findSoundsButton, &undoButton, &halfButton, &doubleButton })
         addAndMakeVisible (b);
+    findSoundsButton.setTooltip ("No one-shots? HitTrace listens to the loop, finds each different drum sound in it, "
+                                 "cuts out a clean example of each and puts them on the kit. Check what it guessed, then fix any drum it got wrong.");
+    findSoundsButton.onClick = [this]
+    {
+        if (proc.getLoop() == nullptr) { showError ("Load or capture a drum loop first."); return; }
+        const auto msg = proc.findSoundsInLoop();
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Sounds found in the loop", msg);
+    };
+    undoButton.setTooltip ("Undo your last fix on the timeline (Ctrl+Z).");
+    undoButton.onClick = [this] { proc.undoEdit(); };
+    halfButton.setTooltip ("Half the tempo: use when the MIDI comes out twice as long as the loop (in double time).");
+    doubleButton.setTooltip ("Double the tempo: use when the MIDI comes out half as long as the loop.");
+    halfButton.onClick = [this] { if (proc.hasResult()) setTempo (proc.getClip().bpm / 2.0); };
+    doubleButton.onClick = [this] { if (proc.hasResult()) setTempo (proc.getClip().bpm * 2.0); };
     loadLoopButton.setTooltip ("Load a drum loop or stem (WAV, AIFF, FLAC, MP3). You can also drag a clip from Ableton onto the timeline.");
     captureButton.setTooltip ("Put HitTrace on the audio track with the drums, press this, then play the track in Ableton. "
                               "It records until you stop, and the MIDI lines up with your bars.");
@@ -156,18 +174,23 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     quantise.onChange = [this] { if (! updatingControls) pushSettings(); };
     addAndMakeVisible (quantise);
 
-    tempoMode.addItemList ({ "Detect", "Ableton's tempo", "Type it" }, 1);
-    tempoMode.setTooltip ("Tempo of the loop. Detect works it out (it prefers Ableton's tempo when the loop fits it).");
+    tempoMode.addItemList ({ "From the loop (Warp on)", "Ableton's tempo (Warp off)", "Type it" }, 1);
+    tempoMode.setTooltip ("How the MIDI lines up with the audio in Ableton.\n"
+                          "From the loop: HitTrace finds the loop's tempo. Use it when the audio clip is warped (Warp on), "
+                          "so the MIDI follows the beat at any song tempo.\n"
+                          "Ableton's tempo: use when the audio clip is NOT warped. The MIDI then sits exactly under the audio at the song's tempo.\n"
+                          "Type it: you know the loop's tempo.");
     tempoMode.onChange = [this] { if (! updatingControls) pushSettings(); };
     addAndMakeVisible (tempoMode);
     bpmEdit.setInputRestrictions (6, "0123456789.");
     bpmEdit.setJustification (juce::Justification::centred);
-    bpmEdit.onReturnKey = [this] { pushSettings(); };
-    bpmEdit.onFocusLost = [this] { pushSettings(); };
+    bpmEdit.onReturnKey = [this] { setTempo (bpmEdit.getText().getDoubleValue()); };
+    bpmEdit.onFocusLost = [this] { if (proc.getSettings().tempoMode == 2) setTempo (bpmEdit.getText().getDoubleValue()); };
     addAndMakeVisible (bpmEdit);
 
     otherInstruments.setTooltip ("Turn on for full mixes or stems with bass, keys or vocals in them. Slower, but stops those sounds turning into drums.");
-    firstHit.setTooltip ("Skip a short silence at the start of the file, so the first hit lands on beat 1.");
+    firstHit.setTooltip ("Skip a short silence at the start of the file, so the first hit lands on beat 1. "
+                         "Leave it off when you drop the MIDI next to the audio clip: then both start at the same point.");
     otherInstruments.onClick = [this] { pushSettings(); };
     firstHit.onClick = [this] { pushSettings(); };
     addAndMakeVisible (otherInstruments);
@@ -182,15 +205,46 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
             juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, src);
     };
     addAndMakeVisible (dragMidi);
+    dragMidi.enabledHint = "onto a MIDI track";
+
+    dragAudio.disabledHint = "find some hits first";
+    auto audioHint = [this] { dragAudio.enabledHint = audioStems ? "one file per drum (click to change)" : "your samples, one mix (click to change)"; dragAudio.repaint(); };
+    audioHint();
+    dragAudio.onClick = [this, audioHint]
+    {
+        juce::PopupMenu m;
+        m.addSectionHeader ("Drag audio as");
+        m.addItem ("One mix of all drums", true, ! audioStems, [this, audioHint] { audioStems = false; audioHint(); });
+        m.addItem ("One file per drum (stems)", true, audioStems, [this, audioHint] { audioStems = true; audioHint(); });
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&dragAudio));
+    };
+    dragAudio.onDrag = [this] (juce::Component* src)
+    {
+        const auto files = proc.renderAudioToTemp (audioStems);
+        if (! files.isEmpty())
+            juce::DragAndDropContainer::performExternalDragDropOfFiles (files, false, src);
+    };
+    addAndMakeVisible (dragAudio);
+
+    // ---- timeline fixes
+    timeline.onRemove = [this] (double sec, int lane) { proc.removeHit (sec, lane); };
+    timeline.onAdd = [this] (double sec, int lane, int vel) { proc.addHit (sec, lane, vel); proc.auditionLane (lane, vel / 127.0f); };
+    timeline.onVelocity = [this] (double sec, int lane, int vel) { proc.setHitVelocity (sec, lane, vel); };
+    timeline.onMoveLane = [this] (double sec, int lane, int newLane, int vel) { proc.moveHitToLane (sec, lane, newLane, vel); };
+    timeline.onAudition = [this] (int lane, float gain) { if (! proc.isPreviewPlaying()) proc.auditionLane (lane, gain); };
+    timeline.onSeek = [this] (double sec) { proc.seekPreview (sec); lastPlayhead = -1.0; };
+    setWantsKeyboardFocus (true);
+
     saveMidiButton.onClick = [this]
     {
-        chooser = std::make_unique<juce::FileChooser> ("Save MIDI", juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
-                                                                        .getChildFile (proc.midiName() + ".mid"), "*.mid");
+        chooser = std::make_unique<juce::FileChooser> ("Save MIDI", startFolder (juce::File::userDocumentsDirectory).getChildFile (proc.midiName() + ".mid"), "*.mid");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
                               [this] (const juce::FileChooser& fc)
         {
             auto f = fc.getResult();
-            if (f != juce::File() && ! proc.writeMidi (f.withFileExtension ("mid"))) showError ("Couldn't write the MIDI file.");
+            if (f == juce::File()) return;
+            proc.lastFolder = f.getParentDirectory();
+            if (! proc.writeMidi (f.withFileExtension ("mid"))) showError ("Couldn't write the MIDI file.");
         });
     };
 
@@ -251,19 +305,25 @@ void HitTraceEditor::resized()
     b.removeFromRight (8);
     loopHeader = b.removeFromTop (34);
     {
-        auto h = loopHeader.withTrimmedLeft (300);
-        clearLoopButton.setBounds (h.removeFromRight (60).reduced (0, 3));
+        auto h = loopHeader;
+        clearLoopButton.setBounds (h.removeFromRight (56).reduced (0, 3));
         h.removeFromRight (6);
-        captureButton.setBounds (h.removeFromRight (150).reduced (0, 3));
+        captureButton.setBounds (h.removeFromRight (136).reduced (0, 3));
         h.removeFromRight (6);
-        loadLoopButton.setBounds (h.removeFromRight (100).reduced (0, 3));
+        loadLoopButton.setBounds (h.removeFromRight (86).reduced (0, 3));
+        h.removeFromRight (6);
+        findSoundsButton.setBounds (h.removeFromRight (140).reduced (0, 3));
+        h.removeFromRight (6);
+        undoButton.setBounds (h.removeFromRight (56).reduced (0, 3));
     }
+    statusArea = b.removeFromBottom (20);
     b.removeFromTop (4);
+    b.removeFromBottom (2);
     timeline.setBounds (b);
 
     auto c = controlsArea.reduced (12, 10);
     auto knobs = c.removeFromTop (104);
-    auto right = knobs.removeFromRight (150);
+    auto right = knobs.removeFromRight (156);
     knobs.removeFromTop (16);
     const int kw = knobs.getWidth() / 3;
     sensitivity.setBounds (knobs.removeFromLeft (kw));
@@ -272,23 +332,30 @@ void HitTraceEditor::resized()
     right.removeFromTop (14);
     quantise.setBounds (right.removeFromTop (26));
     right.removeFromTop (18);
-    auto tr = right.removeFromTop (26);
-    bpmEdit.setBounds (tr.removeFromRight (54));
-    tr.removeFromRight (4);
-    tempoMode.setBounds (tr);
+    tempoMode.setBounds (right.removeFromTop (26));
 
     c.removeFromTop (6);
-    auto toggles = c.removeFromTop (24);
-    otherInstruments.setBounds (toggles.removeFromLeft (210));
-    firstHit.setBounds (toggles);
-    c.removeFromTop (10);
+    auto tempoRow = c.removeFromTop (26);
+    tempoRow.removeFromLeft (44);   // "BPM" label
+    bpmEdit.setBounds (tempoRow.removeFromLeft (60));
+    tempoRow.removeFromLeft (4);
+    halfButton.setBounds (tempoRow.removeFromLeft (30));
+    tempoRow.removeFromLeft (4);
+    doubleButton.setBounds (tempoRow.removeFromLeft (30));
+    tempoRow.removeFromLeft (12);
+    firstHit.setBounds (tempoRow);
+    c.removeFromTop (4);
+    otherInstruments.setBounds (c.removeFromTop (24));
+    c.removeFromTop (8);
     auto prev = c.removeFromTop (30);
-    playButton.setBounds (prev.removeFromLeft (80));
+    playButton.setBounds (prev.removeFromLeft (70));
     prev.removeFromLeft (6);
     previewSource.setBounds (prev.removeFromLeft (170));
     prev.removeFromLeft (6);
     saveMidiButton.setBounds (prev);
-    c.removeFromTop (10);
+    c.removeFromTop (8);
+    dragAudio.setBounds (c.removeFromRight ((c.getWidth() - 8) / 2));
+    c.removeFromRight (8);
     dragMidi.setBounds (c);
 }
 
@@ -309,7 +376,7 @@ void HitTraceEditor::paint (juce::Graphics& g)
     g.drawText ("MIDI FOR", mapBox.getBounds().translated (-70, 0).withWidth (64), juce::Justification::centredRight);
 
     // loop header
-    auto lh = loopHeader;
+    auto lh = loopHeader.withRight (undoButton.getX() - 8);
     g.setColour (theme::text3);
     g.setFont (theme::label());
     g.drawText ("LOOP", lh.removeFromLeft (44), juce::Justification::centredLeft);
@@ -319,7 +386,12 @@ void HitTraceEditor::paint (juce::Graphics& g)
     juce::String loopText = loop != nullptr ? loop->name + "   " + juce::String (loop->seconds(), 1) + " s" : juce::String ("none loaded");
     if (proc.isCapturing())
         loopText = proc.isWaitingForPlay() ? "Waiting for Ableton to play..." : "Recording " + juce::String (proc.capturedSeconds(), 1) + " s";
-    g.drawText (loopText, lh.withWidth (250), juce::Justification::centredLeft, true);
+    g.drawText (loopText, lh, juce::Justification::centredLeft, true);
+
+    // status line under the timeline
+    g.setColour (proc.isAnalysing() ? theme::sig : theme::text2);
+    g.setFont (theme::font (12.0f));
+    g.drawText (proc.getStatus(), statusArea.withTrimmedLeft (4), juce::Justification::centredLeft, true);
 
     // controls panel
     g.setColour (theme::bg1);
@@ -337,13 +409,9 @@ void HitTraceEditor::paint (juce::Graphics& g)
     juce::String tempo = "TEMPO";
     if (proc.hasResult()) tempo << "   " << juce::String (proc.getClip().bpm, 1) << (proc.getClip().bpmDetected ? " found" : "") << ", "
                                 << proc.getClip().bars << (proc.getClip().bars == 1 ? " bar" : " bars");
-    g.drawText (tempo, tempoMode.getBounds().withY (tempoMode.getY() - 14).withHeight (12).withWidth (180), juce::Justification::centredLeft);
+    g.drawText (tempo, tempoMode.getBounds().withY (tempoMode.getY() - 14).withHeight (12).withWidth (200), juce::Justification::centredLeft);
 
-    // status line under the loop header
-    g.setColour (proc.isAnalysing() ? theme::sig : theme::text2);
-    g.setFont (theme::font (12.0f));
-    g.drawText (proc.getStatus(), loopHeader.withTrimmedLeft (300).withRight (loadLoopButton.getX() - 8).withTrimmedLeft (0),
-                juce::Justification::centredRight, true);
+    g.drawText ("BPM", bpmEdit.getBounds().translated (-44, 0).withWidth (40), juce::Justification::centredLeft);
 }
 
 // ============================================================================ refresh
@@ -366,12 +434,20 @@ void HitTraceEditor::refresh()
         shownLoopName = loop != nullptr ? loop->name : juce::String();
         timeline.setAudio (loop != nullptr ? &loop->mono : nullptr, loop != nullptr ? loop->mono.size() / analysisRate : 0.0);
     }
-    timeline.setClip (proc.getClip(), [] (int lane) { return laneShort (lane); });
+    std::vector<int> kitLanes;
+    for (auto& smp : proc.getSamples()) if (smp->lane >= 0) kitLanes.push_back (smp->lane);
+    timeline.setClip (proc.getClip(), kitLanes, proc.getSettings().grid, [] (int lane) { return laneShort (lane); });
     timeline.setBusy (proc.isAnalysing(), "Finding your samples in the loop...");
     timeline.setEmptyText (proc.isCapturing() ? "Recording this track... press Stop when you're done"
-                                              : "Drop a drum loop or stem here, or capture it from the track");
+                                              : "Drag a drum loop or stem here (straight from Ableton's arrangement or browser), "
+                                                "or put HitTrace on the drum track and press Capture");
 
     dragMidi.setEnabledState (! proc.getClip().notes.empty() && ! proc.isAnalysing());
+    dragAudio.setEnabledState (! proc.getClip().notes.empty() && ! proc.isAnalysing());
+    undoButton.setEnabled (proc.canUndo());
+    findSoundsButton.setEnabled (proc.getLoop() != nullptr && ! proc.isCapturing());
+    halfButton.setEnabled (proc.hasResult());
+    doubleButton.setEnabled (proc.hasResult());
     saveMidiButton.setEnabled (! proc.getClip().notes.empty());
     captureButton.setButtonText (proc.isCapturing() ? "Stop capture" : "Capture from track");
     captureButton.setToggleState (proc.isCapturing(), juce::dontSendNotification);
@@ -450,7 +526,8 @@ void HitTraceEditor::refreshControls()
     if (! bpmEdit.hasKeyboardFocus (true))
         bpmEdit.setText (s.tempoMode == 2 ? juce::String (s.manualBpm, 1) : (proc.hasResult() ? juce::String (proc.getClip().bpm, 1) : "-"),
                          juce::dontSendNotification);
-    bpmEdit.setEnabled (s.tempoMode == 2);
+    bpmEdit.setEnabled (true);
+    bpmEdit.setTooltip ("The tempo the MIDI uses. Type a tempo to set it yourself.");
     otherInstruments.setToggleState (s.otherInstruments, juce::dontSendNotification);
     firstHit.setToggleState (s.startAtFirstHit, juce::dontSendNotification);
     previewSource.setSelectedId (s.previewSource + 1, juce::dontSendNotification);
@@ -592,11 +669,40 @@ void HitTraceEditor::addSamples (const juce::StringArray& files, int lane)
 
 void HitTraceEditor::chooseFiles (const juce::String& title, bool multiple, std::function<void (const juce::Array<juce::File>&)> then)
 {
-    chooser = std::make_unique<juce::FileChooser> (title, juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+    chooser = std::make_unique<juce::FileChooser> (title, startFolder (juce::File::userMusicDirectory),
                                                    proc.getFormats().getWildcardForAllFormats() + ";*.gvmap;*.drm;*.txt;*.csv");
     auto flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
     if (multiple) flags |= juce::FileBrowserComponent::canSelectMultipleItems;
     chooser->launchAsync (flags, [then] (const juce::FileChooser& fc) { then (fc.getResults()); });
+}
+
+juce::File HitTraceEditor::startFolder (juce::File::SpecialLocationType fallback) const
+{
+    return proc.lastFolder.isDirectory() ? proc.lastFolder : juce::File::getSpecialLocation (fallback);
+}
+
+void HitTraceEditor::setTempo (double bpm)
+{
+    if (bpm < 30.0 || bpm > 300.0) { refreshControls(); return; }
+    auto s = proc.getSettings();
+    s.tempoMode = 2;
+    s.manualBpm = bpm;
+    proc.setSettings (s);
+}
+
+bool HitTraceEditor::keyPressed (const juce::KeyPress& k)
+{
+    if (k == juce::KeyPress::spaceKey)
+    {
+        if (proc.getLoop() != nullptr) proc.setPreviewPlaying (! proc.isPreviewPlaying());
+        return true;
+    }
+    if (k == juce::KeyPress ('z', juce::ModifierKeys::commandModifier, 0))
+    {
+        proc.undoEdit();
+        return true;
+    }
+    return false;
 }
 
 void HitTraceEditor::showError (const juce::String& text)
@@ -608,11 +714,17 @@ void HitTraceEditor::showHelp()
 {
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "How HitTrace works",
         "1. Load the one-shots that are in your loop (the same kick, snare, hats...) and drag each onto its drum on the kit. "
-        "Hats, snare and ride ask which sound it is (closed / open, head / rim...).\n\n"
+        "Hats, snare and ride ask which sound it is (closed / open, head / rim...). No one-shots? Load the loop and press "
+        "'Find sounds in loop': HitTrace cuts a clean example of each drum out of the recording and puts it on the kit.\n\n"
         "2. Two or more samples on one drum? Click the drum and give each one a velocity range, e.g. soft snare 1-69, hard snare 70-127.\n\n"
-        "3. Drop the drum loop or stem on the timeline, or put HitTrace on the drum track and press Capture, then play.\n\n"
+        "3. Drag the drum loop or stem onto the timeline (straight from Ableton works), or put HitTrace on the drum track, press Capture, then play.\n\n"
         "4. HitTrace finds each sample's sound in the loop, even when hits overlap, and turns the hits into MIDI. "
-        "Velocity comes from how loud each hit was.\n\n"
-        "5. Adjust Sensitivity (and per drum, on the right) until the hits look right, press Play to check, then drag the MIDI into Ableton.\n\n"
+        "Velocity comes from how loud each hit was. Pale hits are ones it's less sure of.\n\n"
+        "5. Fix anything it got wrong on the timeline: double-click to add or remove a hit, drag a hit up or down for velocity, "
+        "right-click to move it to another drum. Ctrl+Z undoes. Your fixes stay when you change Sensitivity.\n\n"
+        "6. Press Play (or Space) to hear it, then drag the MIDI onto a MIDI track, or DRAG AUDIO for your samples as audio "
+        "(click it to choose one mix or one file per drum).\n\n"
+        "Lining up in Ableton: if the audio clip is warped (Warp on), use Tempo 'From the loop'. If it isn't warped, use "
+        "'Ableton's tempo'. Drop the MIDI at the same bar as the audio clip. Captured audio tells you which bar.\n\n"
         "Sounds in the loop that aren't drums (bass, vocal) can go on 'Not a drum' so they don't become MIDI.");
 }

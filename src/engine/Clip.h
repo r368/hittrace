@@ -12,7 +12,7 @@ namespace ht
         double tempoHint = 0.0;        // the DAW's tempo, used when the loop is a whole number of bars at it
         int    grid = 4;               // steps per beat: 0 = off, 2 = 8ths, 3 = 8th triplets, 4 = 16ths, 6 = 16th triplets, 8 = 32nds
         float  strength = 1.0f;        // 0..1 how far hits move towards the grid
-        bool   startAtFirstHit = true; // skip a short silence at the start of the file
+        bool   startAtFirstHit = false; // skip a short silence at the start of the file (MIDI then no longer starts with the audio clip)
         double startBeatOffset = 0.0;  // captured audio: where in the bar the capture began (beats)
     };
 
@@ -23,6 +23,8 @@ namespace ht
         int    sample = 0;
         int    velocity = 100;
         double seconds = 0.0;
+        float  confidence = 1.0f;
+        bool   manual = false;
     };
 
     struct Clip

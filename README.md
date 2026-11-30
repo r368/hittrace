@@ -24,12 +24,25 @@ VST3 + Standalone, Windows (built by GitHub Actions). Made for Ableton Live.
 4. **Tune it.** *Sensitivity* sets how quiet a hit can be and still count (each drum also has its
    own sensitivity on the right). *Dynamics* sets how many dB below a sample's loudest hit is the
    bottom of its velocity range. *Quantise* + *Strength* snap hits to the grid (or turn it off).
-   *Tempo* is detected, taken from Ableton, or typed.
-5. **Check it.** *Play* (while Ableton is stopped) plays the original, your samples at the
-   detected hits, or both.
+   *Tempo*: **From the loop** when the audio clip in Ableton is warped, **Ableton's tempo** when it
+   isn't, or type it (½ and ×2 fix double/half-time guesses).
+5. **Check and fix it.** *Play* or Space (while Ableton is stopped) plays the original, your samples
+   at the detected hits, or both; click the waveform to jump. Pale hits are ones HitTrace is less
+   sure of. On the timeline: double-click adds or removes a hit (snapped to the grid), drag a hit up
+   or down for velocity (arrow keys too), right-click to move it to another drum. Ctrl+Z undoes.
+   Fixes are kept when you change Sensitivity and are saved with the project.
 6. **Out.** Drag **DRAG MIDI** onto a MIDI track, or *Save MIDI*. *MIDI for* picks the note map
    (General MIDI, Ableton Drum Rack, or import a map: GrooveVault `.gvmap`, Cubase `.drm`, or a
-   text list like `36 Kick`).
+   text list like `36 Kick`). **DRAG AUDIO** gives your samples played at those hits, as one mix
+   or one file per drum (click it to choose), lined up with the MIDI.
+
+**Lining up in Ableton.** The MIDI starts where the audio file starts (unless you turn on *Beat 1 at
+first hit*), so drop it at the same bar as the audio clip. Captured audio tells you the bar.
+
+**No one-shots?** Load the loop and press **Find sounds in loop**. HitTrace cuts each different
+drum sound out of the recording (the cleanest example it can find, with the tail rebuilt when the
+next hit cut it off), guesses which drum it is, puts it on the kit and saves the WAVs in
+*Documents/HitTrace/Found sounds*. Check the guesses (drag to fix), then tune as usual.
 
 Sounds in the loop that aren't drums (a bass note, a vocal) can be loaded and dropped on
 **Not a drum (ignore)**: they help the fit and never become MIDI. For full mixes, turn on
@@ -64,6 +77,9 @@ crash, human timing, random velocities) from synthetic one-shots and scores the 
 | Same samples as the loop | 0.99 | 0.98 | 0.91 | 0.86 | 0.93 | 1.00 |
 | Similar, not identical samples | 0.99 | 0.93 | 0.83 | 0.92 | 0.94 | 1.00 |
 | Loop with bass + pad (other instruments on) | 0.95 | 0.88 | 0.87 | 0.48 | 0.64 | 1.00 |
+
+With **no one-shots** (kit built by *Find sounds in loop* from 4-bar loops): kick 0.99, snare 0.98,
+closed hat 0.78.
 
 Also checked: soft vs hard snare picked right 101/101, every velocity inside its range, timing
 within 6 ms, 44.1/48 kHz mixing, silence, MIDI file output. About 0.25 s per 2-bar loop.
