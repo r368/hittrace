@@ -401,6 +401,7 @@ namespace ht
         constexpr int win = maxTemplateFrames + 4;
         std::vector<float> prevL ((size_t) 4 * numBands);
         std::vector<float> contrib ((size_t) win * numBands);
+        std::vector<std::vector<float>> contribK ((size_t) K);   // each sample's part around the candidate
         for (int ci = 0; ci < C; ++ci)
         {
             const int c = cands[(size_t) ci];
@@ -443,6 +444,7 @@ namespace ht
 
             for (int k = 0; k < K; ++k)
             {
+                contribK[(size_t) k].clear();
                 const double a = aSum[(size_t) ci][(size_t) k];
                 if (a <= 1.0e-7) continue;
                 auto& p = ps[(size_t) k];
@@ -466,6 +468,7 @@ namespace ht
                     }
                 }
 
+                contribK[(size_t) k] = contrib;
                 double shareNum = 0.0, shareDen = 0.0, covNum = 0.0, covDen = 0.0;
                 for (int rel = 0; rel < win; ++rel)
                 {
@@ -546,6 +549,92 @@ namespace ht
                 pd.weight = E;
                 if (pd.share > 0.005f)
                     cand.drums.push_back (pd);
+            }
+
+            // Two similar drums both claiming one hit (a low tom read partly as a kick): see whether
+            // one of them alone explains what's there as well as both together. If so it was one
+            // drum, split in two by the fit; the one that fits better gets it all.
+            {
+                const int duelFrames = 24;   // ~140 ms from the attack
+                auto partOf = [&] (int drum, std::vector<float>& out)
+                {
+                    out.assign ((size_t) duelFrames * numBands, 0.0f);
+                    for (int k : byDrum[drum])
+                    {
+                        const auto& ck = contribK[(size_t) k];
+                        if (ck.empty()) continue;
+                        for (int rel = 0; rel < duelFrames; ++rel)
+                            for (int b = 0; b < numBands; ++b)
+                                out[(size_t) rel * numBands + (size_t) b] += ck[(size_t) (rel + 2) * numBands + (size_t) b];
+                    }
+                };
+                std::vector<float> ca, cb;
+                // only for low drums (kick, toms): that's where one sound gets split between two
+                auto isLow = [&] (int k)
+                {
+                    const auto& w = fps[(size_t) k].w;
+                    double lo = 0.0, all = 0.0;
+                    for (int t = 0; t < juce::jmin (8, fps[(size_t) k].frames); ++t)
+                        for (int b = 0; b < numBands; ++b)
+                        {
+                            const double v = w[(size_t) t * numBands + (size_t) b];
+                            all += v;
+                            if (bandCentreHz (b) < 700.0f) lo += v;
+                        }
+                    return lo > 0.6 * all;
+                };
+                for (size_t i = 0; i < cand.drums.size(); ++i)
+                    for (size_t j = i + 1; j < cand.drums.size(); ++j)
+                    {
+                        auto& a = cand.drums[i];
+                        auto& b = cand.drums[j];
+                        if (a.share < 0.08f || b.share < 0.08f) continue;
+                        const int ga = samples[(size_t) a.sample].group;
+                        if (ga >= 0 && ga == samples[(size_t) b.sample].group) continue;
+                        const int ka = fpOfSample[(size_t) a.sample], kb = fpOfSample[(size_t) b.sample];
+                        if (sim[(size_t) ka * K + (size_t) kb] < 0.5f || ! isLow (ka) || ! isLow (kb)) continue;
+
+                        partOf (a.drum, ca);
+                        partOf (b.drum, cb);
+                        // what's there for these two once every other drum takes its part (sqrt domain)
+                        double xa = 0, xb = 0, aa = 0, bb2 = 0, ab = 0, rr = 0;
+                        for (int rel = 0; rel < duelFrames; ++rel)
+                        {
+                            const int t = w0 + 2 + rel;
+                            if (t < 0 || t >= N) continue;
+                            for (int bnd = 0; bnd < numBands; ++bnd)
+                            {
+                                const size_t q = (size_t) rel * numBands + (size_t) bnd;
+                                const float model = L[(size_t) t * numBands + (size_t) bnd];
+                                const double r = std::sqrt (std::max (0.0f, V.at (t, bnd) - (model - ca[q] - cb[q])));
+                                const double pa = std::sqrt (ca[q]), pb = std::sqrt (cb[q]);
+                                xa += r * pa; xb += r * pb; aa += pa * pa; bb2 += pb * pb; ab += pa * pb; rr += r * r;
+                            }
+                        }
+                        if (aa <= 0.0 || bb2 <= 0.0 || rr <= 0.0) continue;
+                        const double ea = rr - xa * xa / aa, eb = rr - xb * xb / bb2;
+                        double ePair = std::min (ea, eb);
+                        const double det = aa * bb2 - ab * ab;
+                        if (det > 1.0e-12)
+                        {
+                            const double x = (xa * bb2 - xb * ab) / det, y = (xb * aa - xa * ab) / det;
+                            if (x > 0.0 && y > 0.0)
+                                ePair = rr - 2 * x * xa - 2 * y * xb + x * x * aa + y * y * bb2 + 2 * x * y * ab;
+                        }
+                        const double single = std::min (ea, eb);
+                        // both needed: together they explain clearly more than either alone
+                        if (single - ePair > 0.25 * single) continue;
+
+                        const bool aWins = ea <= eb;
+                        auto& keep = aWins ? a : b;
+                        auto& lose = aWins ? b : a;
+                        keep.share += lose.share;
+                        keep.db += toDb (std::sqrt ((keep.weight + lose.weight) / std::max (keep.weight, 1.0e-12)));
+                        keep.weight += lose.weight;
+                        lose.share = 0.0f;   // removed below
+                    }
+                cand.drums.erase (std::remove_if (cand.drums.begin(), cand.drums.end(), [] (const Candidate::PerDrum& d) { return d.share <= 0.0f; }),
+                                  cand.drums.end());
             }
 
             // Exclusive groups (closed / open hat...): fold the weaker ones into the strongest.
@@ -765,6 +854,7 @@ namespace ht
             double loud = 0.0, gap = 0.0;
             double bleed = 0.0;                     // how much of something else is still ringing under it
             int bandwidth = 0;                      // bands within 30 dB of its loudest (more = something else hit too)
+            float lowPitch = 0.0f;                  // strongest band under 400 Hz once the attack has passed
         };
         std::vector<Seg> segs;
         const int n = (int) x.size();
@@ -829,6 +919,20 @@ namespace ht
                 for (auto v : s.attack) if (v > 0.0316 * mx) ++s.bandwidth;
             }
             {
+                // pitch of the body (60-140 ms in): a kick has settled low by then, a tom rings higher
+                std::vector<double> lowBody (numBands, 0.0);
+                const int t1 = juce::jmin (V.frames - 1, juce::jmin (c + 24, end / hopSize));
+                for (int t = c + 8; t <= t1; ++t)
+                    for (int b = 0; b < numBands && bandCentreHz (b) < 400.0f; ++b)
+                    {
+                        double pre = 0.0;
+                        for (int q = juce::jmax (0, c - 6); q <= c - 4; ++q) pre = std::max (pre, (double) V.at (q, b));
+                        lowBody[(size_t) b] += std::max (0.0, (double) V.at (t, b) - pre);
+                    }
+                const auto it = std::max_element (lowBody.begin(), lowBody.end());
+                if (*it > 0.0) s.lowPitch = bandCentreHz ((int) (it - lowBody.begin()));
+            }
+            {
                 // Sound already there just before this hit, per band, relative to the hit itself.
                 double pre = 0.0, worst = 0.0;
                 for (int b = 0; b < numBands; ++b)
@@ -856,6 +960,15 @@ namespace ht
             s.feat = shape (s.attack);
             const auto bs = shape (body);
             for (auto v : bs) s.feat.push_back (0.5 * v);
+            {
+                // Low drums at different pitches (kick vs floor tom) can look alike in rough spectral
+                // shape, so pitch counts extra, as much as the sound is low.
+                double lowE = 0.0, allE = 0.0;
+                for (int b = 0; b < numBands; ++b) { allE += body[(size_t) b]; if (bandCentreHz (b) < 400.0f) lowE += body[(size_t) b]; }
+                const double lowFrac = allE > 0.0 ? lowE / allE : 0.0;
+                const double pitchFeat = s.lowPitch > 0.0f ? std::log (s.lowPitch / 60.0) : 0.0;
+                for (int r = 0; r < 10; ++r) s.feat.push_back (5.0 * lowFrac * pitchFeat);
+            }
             segs.push_back (std::move (s));
         }
         if (segs.empty()) return out;
@@ -1047,6 +1160,16 @@ namespace ht
             };
             const double ringSec = medianRing (high > 0.5);
 
+            {
+                std::vector<float> lp;
+                for (int i : cl) if (segs[(size_t) i].lowPitch > 0.0f) lp.push_back (segs[(size_t) i].lowPitch);
+                if (! lp.empty())
+                {
+                    std::nth_element (lp.begin(), lp.begin() + (long) lp.size() / 2, lp.end());
+                    f.pitchHz = lp[lp.size() / 2];
+                }
+            }
+
             if (high > 0.5)
                 f.kind = ringSec < 0.1 ? Kind::HatClosed : (ringSec < 0.5 && s.gap < 0.7 ? Kind::HatOpen : Kind::Cymbal);
             else if (low > 0.4 && low > lowMid)
@@ -1056,6 +1179,27 @@ namespace ht
             else
                 f.kind = Kind::Snare;
             out.push_back (std::move (f));
+        }
+
+        // Low drums: the one heard most is the kick; low drums ringing at a clearly different
+        // (higher) pitch are toms, not more kicks.
+        {
+            int kick = -1;
+            for (size_t i = 0; i < out.size(); ++i)
+                if ((out[i].kind == Kind::Kick || out[i].kind == Kind::Tom) && (kick < 0 || out[i].count > out[(size_t) kick].count))
+                    kick = (int) i;
+            if (kick >= 0)
+            {
+                const float kp = out[(size_t) kick].pitchHz;
+                out[(size_t) kick].kind = Kind::Kick;
+                for (size_t i = 0; i < out.size(); ++i)
+                {
+                    if ((int) i == kick || (out[i].kind != Kind::Kick && out[i].kind != Kind::Tom)) continue;
+                    const float p = out[i].pitchHz;
+                    if (kp > 0.0f && p > 0.0f)
+                        out[i].kind = p > kp * 1.25f ? Kind::Tom : Kind::Kick;
+                }
+            }
         }
 
         // Cleanest of each kind first: a kick with a hat on top covers more bands than a kick alone.

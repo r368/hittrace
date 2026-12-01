@@ -36,6 +36,15 @@ VST3 + Standalone, Windows (built by GitHub Actions). Made for Ableton Live.
    text list like `36 Kick`). **DRAG AUDIO** gives your samples played at those hits, as one mix
    or one file per drum (click it to choose), lined up with the MIDI.
 
+**Only part of the loop.** Drag across the waveform to pick a section: only that part becomes
+MIDI (and plays, and drags out as audio). Double-click the waveform for the whole loop again.
+A clip dragged in from Ableton brings its whole audio file, so either pick the section here or
+consolidate the clip first (Ctrl+J) and drag that.
+
+**Hearing it.** Play and the sample play buttons sound through the track HitTrace is on. If
+Ableton isn't running the plugin (frozen or switched-off track, monitoring off), the status line
+says so. While Play is on, HitTrace replaces what's coming in on the track.
+
 **Lining up in Ableton.** The MIDI starts where the audio file starts (unless you turn on *Beat 1 at
 first hit*), so drop it at the same bar as the audio clip. Captured audio tells you the bar.
 
@@ -79,7 +88,8 @@ crash, human timing, random velocities) from synthetic one-shots and scores the 
 | Loop with bass + pad (other instruments on) | 0.95 | 0.88 | 0.87 | 0.48 | 0.64 | 1.00 |
 
 With **no one-shots** (kit built by *Find sounds in loop* from 4-bar loops): kick 0.99, snare 0.98,
-closed hat 0.78.
+closed hat 0.78; toms come out as toms (told apart from the kick by pitch) in 6 of 6 loops.
+Low floor tom (70-90 Hz) next to the kick, with one-shots: tom 0.82, kick 0.94.
 
 Also checked: soft vs hard snare picked right 101/101, every velocity inside its range, timing
 within 6 ms, 44.1/48 kHz mixing, silence, MIDI file output. About 0.25 s per 2-bar loop.

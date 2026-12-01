@@ -98,6 +98,12 @@ namespace
                 ph += pi2 * v.pitch * (105.0 + 30.0 * std::exp (-t * 20.0)) / sr;
                 x[(size_t) i] = (float) (0.9 * std::sin (ph) * std::exp (-t * 7.0 / v.decay));
             }
+            if (v.seed >= 40)   // real toms: the stick on the head makes a short click
+            {
+                auto click = noise (400, v.seed);
+                filter (click, juce::IIRCoefficients::makeBandPass (sr, 1800.0, 0.8));
+                for (int i = 0; i < 400; ++i) x[(size_t) i] += 0.35f * click[(size_t) i] * (float) std::exp (-i / 80.0);
+            }
         }
         // short fade at the end, like any trimmed one-shot
         const int fade = juce::jmin ((int) x.size(), 441);
@@ -408,6 +414,7 @@ int main (int argc, char** argv)
         vk[Snare] = { makeDrum (Snare, { 0.93f, 1.2f, 0.85f, 32 }) };
         vk[HatC]  = { makeDrum (HatC,  { 1.0f, 1.4f, 0.85f, 33 }) };
         vk[HatO]  = { makeDrum (HatO,  { 1.0f, 0.8f, 1.1f, 34 }) };
+        if (mode0 == "lowtom") { k[Tom] = { makeDrum (Tom, { 0.68f, 1.4f, 1.0f, 41 }) }; g[4] = given (k[Tom][0], Tom); }
         auto audio = render (truth, mode0 == "sim" ? vk : k, 8 * 60.0 / bpm);
         const juce::String mode = argc > 2 ? juce::String (argv[2]) : juce::String();
         if (mode == "ks") g.resize (2);
@@ -474,6 +481,16 @@ int main (int argc, char** argv)
         auto r = runSuite ("with bass + pad", loops, exact, full, true, true, false, 0.5f, all);
         check (r.total[Kick].f1() > 0.85 && r.total[Snare].f1() > 0.85 && r.total[HatC].f1() > 0.8,
                "loop with bass and pad: kick/snare F1 > 0.85, hats > 0.8");
+    }
+
+    // A low floor tom next to the kick: the two must not blend.
+    {
+        Kit lowTom = exact;
+        lowTom[Tom] = { makeDrum (Tom, { 0.68f, 1.4f, 1.0f, 41 }) };   // ~70-90 Hz, rings longer
+        std::vector<HitDetector::Sample> g { given (exact[Kick][0], Kick), given (exact[Snare][0], Snare), given (exact[HatC][0], HatC),
+                                             given (exact[HatO][0], HatO), given (lowTom[Tom][0], Tom), given (exact[Crash][0], Crash) };
+        auto r = runSuite ("low floor tom", loops, lowTom, g, false, true, false, 0.5f, all);
+        check (r.total[Tom].f1() > 0.8 && r.total[Kick].f1() > 0.9, "low floor tom and kick told apart (tom F1 > 0.8, kick > 0.9)");
     }
 
     // Hats are in the loop but the user only gave kick and snare: no hats should turn into snares.
@@ -643,6 +660,33 @@ int main (int argc, char** argv)
         std::printf ("  kick %.2f  snare %.2f  hat %.2f (F1 using only sounds found in the loop)\n", f1k / runs, f1s / runs, f1h / runs);
         check (kindsOk >= runs - 1, "kick, snare and hat found and named in the loop (" + juce::String (kindsOk) + "/" + juce::String (runs) + ")");
         check (f1k / runs > 0.85 && f1s / runs > 0.85 && f1h / runs > 0.75, "detection with the found kit: kick/snare F1 > 0.85, hat > 0.75");
+    }
+
+    // Find sounds with toms in the loop: toms must come out as toms, not as more kicks.
+    {
+        int tomsFound = 0, runs = 0;
+        Kit k2 = exact;
+        k2[Tom] = { makeDrum (Tom, { 0.85f, 1.2f, 1.0f, 42 }) };
+        for (int seed = 60; seed < 66; ++seed)
+        {
+            juce::Random rr (seed);
+            const double bpm = 90.0 + rr.nextInt (30);
+            std::vector<TruthHit> truth;
+            for (int bar = 0; bar < 4; ++bar)   // a groove with a tom fill at the end of every bar
+            {
+                auto g = randomGroove (rr, bpm, 1, true, false);
+                for (auto& t : g) { t.seconds += bar * 4 * 60.0 / bpm; truth.push_back (t); }
+            }
+            auto audio = render (truth, k2, 16 * 60.0 / bpm);
+            const auto found = HitDetector::findSounds (audio);
+            juce::String names;
+            bool tom = false;
+            for (auto& f : found) { tom = tom || f.kind == HitDetector::Kind::Tom; names << HitDetector::kindName (f.kind) << "(" << f.count << ", " << (int) f.pitchHz << " Hz) "; }
+            if (std::getenv ("HT_FIND")) std::printf ("  toms seed %d: %s\n", seed, names.toRawUTF8());
+            tomsFound += tom ? 1 : 0;
+            ++runs;
+        }
+        check (tomsFound >= runs - 1, "find sounds names the tom a tom (" + juce::String (tomsFound) + "/" + juce::String (runs) + ")");
     }
 
     std::printf (failures == 0 ? "\nALL PASSED\n" : "\n%d FAILED\n", failures);

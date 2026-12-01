@@ -127,6 +127,7 @@ namespace ht
     {
         dragging = false;
         dragVelocity = -1;
+        dragA = dragB = -1.0;
         if (busy || peaks.empty()) return;
         const auto l = layout();
         const int n = noteAt (l, e.position);
@@ -147,15 +148,24 @@ namespace ht
             dragStartVelocity = note.velocity;
             if (onAudition) onAudition (note.drum, (float) note.velocity / 127.0f);
         }
-        else if (l.wave.contains (e.position) || e.position.y < l.area.getY())
+        else if ((l.wave.contains (e.position) || e.position.y < l.area.getY()) && e.position.x >= l.area.getX())
         {
-            if (onSeek && e.position.x >= l.area.getX()) onSeek (secondsAt (l, e.position.x));
+            dragA = secondsAt (l, e.position.x);   // a click seeks, a drag picks a section
         }
         repaint();
     }
 
     void HitTimeline::mouseDrag (const juce::MouseEvent& e)
     {
+        if (dragA >= 0.0)
+        {
+            if (std::abs (e.getDistanceFromDragStartX()) > 3)
+            {
+                dragB = secondsAt (layout(), e.position.x);
+                repaint();
+            }
+            return;
+        }
         if (! juce::isPositiveAndBelow (selected, (int) clip.notes.size()) || e.mods.isPopupMenu()) return;
         if (! dragging && std::abs (e.getDistanceFromDragStartY()) < 3) return;
         dragging = true;
@@ -168,6 +178,15 @@ namespace ht
 
     void HitTimeline::mouseUp (const juce::MouseEvent&)
     {
+        if (dragA >= 0.0)
+        {
+            const double a = dragA, b = dragB;
+            dragA = dragB = -1.0;
+            if (b >= 0.0) { if (onSection) onSection (std::min (a, b), std::max (a, b)); }
+            else if (onSeek) onSeek (a);
+            repaint();
+            return;
+        }
         if (dragging && dragVelocity > 0 && juce::isPositiveAndBelow (selected, (int) clip.notes.size()))
         {
             const auto n = clip.notes[(size_t) selected];
@@ -182,6 +201,11 @@ namespace ht
     {
         if (busy || peaks.empty() || e.mods.isPopupMenu()) return;
         const auto l = layout();
+        if (l.wave.contains (e.position))
+        {
+            if (onSection) onSection (0.0, 0.0);   // back to the whole loop
+            return;
+        }
         const int n = noteAt (l, e.position);
         if (n >= 0)
         {
@@ -350,8 +374,29 @@ namespace ht
 
             g.setColour (theme::text3);
             g.setFont (theme::font (10.5f));
-            g.drawText ("Double-click: add or remove a hit.  Drag a hit up/down: velocity.  Right-click: more.  Ctrl+Z: undo.  Pale = unsure.",
+            g.drawText ("Drag across the waveform: use only that section (double-click it: whole loop).  Double-click a lane: add/remove a hit.  "
+                        "Drag a hit up/down: velocity.  Right-click: more.  Ctrl+Z: undo.  Pale = unsure.",
                         l.hint.withTrimmedLeft (l.labels.getWidth()), juce::Justification::centredLeft, true);
+        }
+
+        // section: everything outside it is dimmed
+        {
+            const bool dragSel = dragA >= 0.0 && dragB >= 0.0;
+            const double a = dragSel ? std::min (dragA, dragB) : secA, e2 = dragSel ? std::max (dragA, dragB) : secB;
+            if (e2 > a)
+            {
+                const float xa = xOf (l, a), xb = xOf (l, e2);
+                const float top = wave.getY(), bottom = area.getBottom();
+                g.setColour (theme::bg0.withAlpha (0.62f));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (area.getX(), top, xa, bottom));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (xb, top, area.getRight(), bottom));
+                g.setColour (theme::sig);
+                g.drawLine (xa, top, xa, bottom, 1.5f);
+                g.drawLine (xb, top, xb, bottom, 1.5f);
+                g.setFont (theme::font (10.5f, true));
+                g.drawText (dragSel ? juce::String ("release to use this section") : juce::String ("SECTION"),
+                            juce::Rectangle<float> (xa + 4.0f, wave.getBottom() - 14.0f, 160.0f, 12.0f), juce::Justification::centredLeft);
+            }
         }
 
         if (playhead >= 0.0)

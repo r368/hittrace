@@ -37,6 +37,7 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     {
         const auto& s = proc.getSamples();
         if (! juce::isPositiveAndBelow (i, (int) s.size())) return;
+        proc.audition (i);   // hear it, to know which drum it is
         const int lane = s[(size_t) i]->lane;
         if (lane == laneNone) return;
         selectedLane = lane;
@@ -138,7 +139,8 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     clearLoopButton.onClick = [this] { proc.clearLoop(); };
 
     playButton.setClickingTogglesState (false);
-    playButton.setTooltip ("Hear the result while Ableton is stopped. Space also works.");
+    playButton.setTooltip ("Hear the loop, your samples at the hits, or both (pick below). Space also works. "
+                           "While it plays it replaces what's coming in on the track.");
     playButton.onClick = [this] { proc.setPreviewPlaying (! proc.isPreviewPlaying()); };
     previewSource.addItemList ({ "Original loop", "Your samples (MIDI)", "Both" }, 1);
     previewSource.setTooltip ("What Play plays: the loop, your samples at the detected hits and velocities, or both together to check they line up.");
@@ -233,6 +235,7 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     timeline.onMoveLane = [this] (double sec, int lane, int newLane, int vel) { proc.moveHitToLane (sec, lane, newLane, vel); };
     timeline.onAudition = [this] (int lane, float gain) { if (! proc.isPreviewPlaying()) proc.auditionLane (lane, gain); };
     timeline.onSeek = [this] (double sec) { proc.seekPreview (sec); lastPlayhead = -1.0; };
+    timeline.onSection = [this] (double a, double b) { proc.setSection (a, b); };
     setWantsKeyboardFocus (true);
 
     saveMidiButton.onClick = [this]
@@ -391,7 +394,16 @@ void HitTraceEditor::paint (juce::Graphics& g)
     // status line under the timeline
     g.setColour (proc.isAnalysing() ? theme::sig : theme::text2);
     g.setFont (theme::font (12.0f));
-    g.drawText (proc.getStatus(), statusArea.withTrimmedLeft (4), juce::Justification::centredLeft, true);
+    juce::String statusText = proc.getStatus();
+    if (proc.soundWanted() && proc.msSinceAudio() > 600)
+    {
+        // Nothing can be heard: the host isn't running this plugin's audio at all.
+        g.setColour (theme::brand);
+        statusText = juce::JUCEApplicationBase::isStandaloneApp()
+                   ? "No sound: open Options > Audio/MIDI Settings and pick an output device."
+                   : "No sound: Ableton isn't running HitTrace. Put it on an audio track (not frozen, device on) and set the track's Monitor to In.";
+    }
+    g.drawText (statusText, statusArea.withTrimmedLeft (4), juce::Justification::centredLeft, true);
 
     // controls panel
     g.setColour (theme::bg1);
@@ -438,6 +450,7 @@ void HitTraceEditor::refresh()
     for (auto& smp : proc.getSamples()) if (smp->lane >= 0) kitLanes.push_back (smp->lane);
     timeline.setClip (proc.getClip(), kitLanes, proc.getSettings().grid, [] (int lane) { return laneShort (lane); });
     timeline.setBusy (proc.isAnalysing(), "Finding your samples in the loop...");
+    timeline.setSection (proc.hasSection() ? proc.sectionStart() : 0.0, proc.hasSection() ? proc.sectionEnd() : 0.0);
     timeline.setEmptyText (proc.isCapturing() ? "Recording this track... press Stop when you're done"
                                               : "Drag a drum loop or stem here (straight from Ableton's arrangement or browser), "
                                                 "or put HitTrace on the drum track and press Capture");
@@ -582,6 +595,8 @@ void HitTraceEditor::timerCallback()
 
     if (proc.isCapturing())
         repaint (loopHeader);
+    if (proc.soundWanted())
+        repaint (statusArea);
 }
 
 // ============================================================================ files

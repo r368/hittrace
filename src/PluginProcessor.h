@@ -7,6 +7,7 @@
 #include "maps/DrumMap.h"
 #include <atomic>
 #include <memory>
+#include <limits>
 
 namespace ht
 {
@@ -90,7 +91,9 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    // "Never silent": stops hosts putting HitTrace to sleep when the track is quiet, which
+    // would also silence Play and the sample play buttons.
+    double getTailLengthSeconds() const override { return std::numeric_limits<double>::infinity(); }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
@@ -163,6 +166,16 @@ public:
     void audition (int sampleIndex, float gain = 0.8f);
     void auditionLane (int lane, float gain = 0.8f);   // plays the sample whose range holds this loudness
     void seekPreview (double seconds);
+    // How long since the host last ran the audio (ms). Large while sound is wanted = the host
+    // isn't processing this plugin, so nothing can be heard.
+    juce::uint32 msSinceAudio() const { return juce::Time::getMillisecondCounter() - lastProcessMs.load(); }
+    bool soundWanted() const { return previewPlaying.load() || juce::Time::getMillisecondCounter() - lastAuditionMs < 1500; }
+
+    // ---- section: only this part of the loop becomes MIDI (end 0 = the whole loop)
+    void setSection (double startSeconds, double endSeconds);
+    double sectionStart() const { return secStart; }
+    double sectionEnd() const { return secEnd > secStart ? secEnd : (loop != nullptr ? loop->mono.size() / ht::analysisRate : 0.0); }
+    bool hasSection() const { return secEnd > secStart; }
 
     juce::AudioFormatManager& getFormats() { return formats; }
 
@@ -184,6 +197,9 @@ private:
 
     std::vector<ht::HitEdit> edits;
     int editGroup = 0;
+    double secStart = 0.0, secEnd = 0.0;
+    std::atomic<juce::uint32> lastProcessMs { 0 };
+    juce::uint32 lastAuditionMs = 0;
 
     juce::AudioFormatManager formats;
     std::vector<std::unique_ptr<ht::KitSample>> samples;
@@ -202,6 +218,7 @@ private:
     std::atomic<bool> analysing { false };
     juce::CriticalSection resultLock;
     std::unique_ptr<ht::HitDetector::Analysis> pendingResult;
+    int pendingResultId = 0;
     int requestId = 0;
 
     // audio thread

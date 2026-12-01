@@ -76,6 +76,22 @@ int main (int argc, char** argv)
     pump (200);
     snap ("03_edited.png");
 
+    // section: only part of the loop
+    {
+        const auto whole = proc->getClip().notes.size();
+        proc->setSection (2.55, 5.05);   // roughly bar 2 at 96 bpm (2.5 s per bar)
+        const auto& c = proc->getClip();
+        std::printf ("section %.3f-%.3f: %d notes (whole loop %d), %d bar(s), first note beat %.3f, beatToSeconds(0) %.3f\n",
+                     proc->sectionStart(), proc->sectionEnd(), (int) c.notes.size(), (int) whole, c.bars,
+                     c.notes.empty() ? -1.0 : c.notes.front().beat, c.beatToSeconds (0.0));
+        pump (100);
+        snap ("05_section.png");
+        const auto secMidi = proc->writeMidiToTemp();
+        std::printf ("section midi exists=%d\n", (int) secMidi.existsAsFile());
+        proc->setSection (0.0, 0.0);
+        std::printf ("whole again: %d notes\n", (int) proc->getClip().notes.size());
+    }
+
     // audio out
     const auto mix = proc->renderAudioToTemp (false);
     const auto stems = proc->renderAudioToTemp (true);
@@ -106,7 +122,9 @@ int main (int argc, char** argv)
         pump (200);
         std::printf ("find sounds: %s\n", msg.toRawUTF8());
         for (auto& smp : p3->getSamples()) std::printf ("   %s -> %s\n", smp->name.toRawUTF8(), ht::laneLabel (smp->lane).toRawUTF8());
-        std::printf ("status: %s\n", p3->getStatus().toRawUTF8());
+        std::printf ("status: %s (analysing %d, result %d)\n", p3->getStatus().toRawUTF8(), (int) p3->isAnalysing(), (int) p3->hasResult());
+        pump (3000);
+        std::printf ("status later: %s\n", p3->getStatus().toRawUTF8());
         auto img = ed3->createComponentSnapshot (ed3->getLocalBounds(), true, 1.0f);
         juce::PNGImageFormat png;
         auto f3 = out.getChildFile ("04_found.png");

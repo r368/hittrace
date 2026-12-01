@@ -78,6 +78,7 @@ public:
             {
                 const juce::ScopedLock sl (owner.resultLock);
                 owner.pendingResult = std::make_unique<HitDetector::Analysis> (std::move (res));
+                owner.pendingResultId = id;
             }
             owner.triggerAsyncUpdate();
         }
@@ -133,6 +134,7 @@ void HitTraceProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 {
     juce::ScopedNoDenormals noDenormals;
     midi.clear();
+    lastProcessMs = juce::Time::getMillisecondCounter();
     const int n = buffer.getNumSamples();
     const int chans = buffer.getNumChannels();
 
@@ -185,9 +187,10 @@ void HitTraceProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     }
     hostWasPlaying = playing;
 
-    // ---- preview (only while the DAW is stopped, so it never plays over your song)
-    if (previewPlaying.load() && (! playing || standalone))
+    // ---- preview: replaces what's coming in on the track while it plays
+    if (previewPlaying.load())
     {
+        buffer.clear();
         const juce::SpinLock::ScopedTryLockType sl (previewLock);
         if (sl.isLocked() && previewBuffer != nullptr && previewBuffer->getNumSamples() > 0)
         {
@@ -403,6 +406,7 @@ juce::String HitTraceProcessor::loadLoopFile (const juce::File& f)
     loop = std::move (l);
     loopAtHost.reset();
     edits.clear();
+    secStart = secEnd = 0.0;
     lastFolder = f.getParentDirectory();
     setPreviewPlaying (false);
     requestAnalysis();
@@ -414,6 +418,7 @@ void HitTraceProcessor::clearLoop()
 {
     loop.reset();
     edits.clear();
+    secStart = secEnd = 0.0;
     loopAtHost.reset();
     setPreviewPlaying (false);
     analysis = {};
@@ -512,6 +517,7 @@ void HitTraceProcessor::handleAsyncUpdate()
             loop = std::move (l);
             loopAtHost.reset();
             edits.clear();
+            secStart = secEnd = 0.0;
             requestAnalysis();
         }
     }
@@ -520,6 +526,7 @@ void HitTraceProcessor::handleAsyncUpdate()
     {
         const juce::ScopedLock sl (resultLock);
         res = std::move (pendingResult);
+        if (pendingResultId != requestId) res.reset();   // an older request: a newer one is on its way
     }
     if (res != nullptr)
     {
@@ -553,6 +560,25 @@ void HitTraceProcessor::repick()
                 hits.end());
     applyEdits();
 
+    // Only the chosen section becomes MIDI: cut the hits (and the onset curve used for tempo)
+    // to it, build the clip as if the section were the whole file, then put it back in place.
+    const double a = hasSection() ? secStart : 0.0;
+    const double dur = hasSection() ? secEnd - secStart : analysis.durationSeconds;
+    std::vector<HitDetector::Hit> inSection;
+    for (auto h : hits)
+        if (! hasSection() || (h.seconds >= a - 0.015 && h.seconds < secEnd - 0.015))
+        {
+            h.seconds = std::max (0.0, h.seconds - a);
+            inSection.push_back (h);
+        }
+    std::vector<float> flux = analysis.flux;
+    if (hasSection())
+    {
+        const auto frameOf = [] (double sec) { return (int) std::lround ((sec * analysisRate + (fftSize / 2 + 2 * hopSize)) / hopSize); };
+        const int f0 = juce::jlimit (0, (int) flux.size(), frameOf (secStart)), f1 = juce::jlimit (f0, (int) flux.size(), frameOf (secEnd));
+        flux = std::vector<float> (analysis.flux.begin() + f0, analysis.flux.begin() + f1);
+    }
+
     ClipSettings cs;
     cs.grid = settings.grid;
     cs.strength = settings.strength;
@@ -561,13 +587,17 @@ void HitTraceProcessor::repick()
     if (settings.tempoMode == 2)                       cs.bpm = settings.manualBpm;
     else if (loop->captured && loop->captureBpm > 0.0) cs.bpm = loop->captureBpm;
     else if (settings.tempoMode == 1)                  cs.bpm = lastHostBpm.load();   // 0 = detect if the DAW gave none
+    double capturePpqAtStart = 0.0;
     if (loop->captured && loop->captureBpm > 0.0)
     {
-        const double barStart = std::floor (loop->capturePpq / loop->beatsPerBar) * loop->beatsPerBar;
-        cs.startBeatOffset = loop->capturePpq - barStart;
+        capturePpqAtStart = loop->capturePpq + a * loop->captureBpm / 60.0;
+        const double barStart = std::floor (capturePpqAtStart / loop->beatsPerBar) * loop->beatsPerBar;
+        cs.startBeatOffset = capturePpqAtStart - barStart;
         cs.startAtFirstHit = false;
     }
-    clip = makeClip (hits, analysis.flux, analysis.durationSeconds, cs);
+    clip = makeClip (inSection, flux, dur, cs);
+    clip.startSeconds += a;
+    for (auto& nn : clip.notes) nn.seconds += a;
 
     std::map<int, int> counts;
     for (auto& nn : clip.notes) ++counts[nn.drum];
@@ -576,7 +606,9 @@ void HitTraceProcessor::repick()
     status = clip.notes.empty() ? juce::String ("No hits found. Check the kit, or turn Sensitivity up.")
                                 : juce::String ((int) clip.notes.size()) + " hits: " + parts.joinIntoString (", ");
     if (! clip.notes.empty() && loop->captured && loop->captureBpm > 0.0)
-        status << ". Drop the MIDI at bar " << (int) std::floor (loop->capturePpq / loop->beatsPerBar) + 1 << " to line up with the song";
+        status << ". Drop the MIDI at bar " << (int) std::floor (capturePpqAtStart / loop->beatsPerBar) + 1 << " to line up with the song";
+    if (hasSection())
+        status << " (section " << juce::String (secStart, 2) << "-" << juce::String (secEnd, 2) << " s)";
     if (! edits.empty())
         status << " (" << (int) edits.size() << (edits.size() == 1 ? " fix" : " fixes") << " by hand)";
 
@@ -613,14 +645,15 @@ void HitTraceProcessor::rebuildPreview()
             resampleForHost (tmp);
             loopAtHost = std::make_unique<juce::AudioBuffer<float>> (std::move (tmp.atHostRate));
         }
-        const int len = loopAtHost->getNumSamples();
+        const int from = juce::jlimit (0, loopAtHost->getNumSamples() - 1, (int) (sectionStart() * hostRate));
+        const int len = juce::jmax (1, juce::jmin (loopAtHost->getNumSamples() - from, (int) ((sectionEnd() - sectionStart()) * hostRate)));
         buf = std::make_shared<juce::AudioBuffer<float>> (2, len);
         buf->clear();
 
         const int src = settings.previewSource;
         if (src == 0 || src == 2)
             for (int c = 0; c < 2; ++c)
-                buf->addFrom (c, 0, *loopAtHost, juce::jmin (c, loopAtHost->getNumChannels() - 1), 0, len, src == 2 ? 0.5f : 1.0f);
+                buf->addFrom (c, 0, *loopAtHost, juce::jmin (c, loopAtHost->getNumChannels() - 1), from, len, src == 2 ? 0.5f : 1.0f);
 
         if (src == 1 || src == 2)
             for (auto& nn : clip.notes)
@@ -628,7 +661,7 @@ void HitTraceProcessor::rebuildPreview()
                 if (! juce::isPositiveAndBelow (nn.sample, (int) samples.size())) continue;
                 auto& smp = *samples[(size_t) nn.sample];
                 resampleForHost (smp);
-                const int at = (int) std::lround (clip.beatToSeconds (nn.beat) * hostRate);
+                const int at = (int) std::lround ((clip.beatToSeconds (nn.beat) - sectionStart()) * hostRate);
                 if (at < 0 || at >= len) continue;
                 const float g = std::pow (nn.velocity / 127.0f, 2.0f);
                 const int take = juce::jmin (smp.atHostRate.getNumSamples(), len - at);
@@ -654,7 +687,35 @@ void HitTraceProcessor::setPreviewPlaying (bool shouldPlay)
     sendChangeMessage();
 }
 
-double HitTraceProcessor::previewSeconds() const { return previewPosPublic.load() / hostRate; }
+double HitTraceProcessor::previewSeconds() const { return sectionStart() + previewPosPublic.load() / hostRate; }
+
+void HitTraceProcessor::setSection (double startSeconds, double endSeconds)
+{
+    if (loop == nullptr) return;
+    const double total = loop->mono.size() / analysisRate;
+    double a = juce::jlimit (0.0, total, std::min (startSeconds, endSeconds));
+    double b = juce::jlimit (0.0, total, std::max (startSeconds, endSeconds));
+    // Close to a beat of the current grid? Snap, so the section starts on the beat.
+    if (clip.bpm > 0.0 && b - a > 0.1)
+    {
+        const double eighth = 30.0 / clip.bpm;
+        auto snap = [&] (double sec)
+        {
+            const double beatSec = clip.beatToSeconds (std::round (clip.secondsToBeat (sec)));
+            return std::abs (beatSec - sec) < eighth * 0.5 ? juce::jlimit (0.0, total, beatSec) : sec;
+        };
+        a = snap (a);
+        b = snap (b);
+    }
+    if (b - a < 0.1 || (a <= 0.001 && b >= total - 0.001)) a = b = 0.0;   // the whole loop
+    secStart = a;
+    secEnd = b;
+    {
+        const juce::SpinLock::ScopedLockType sl (previewLock);
+        previewPos = 0;
+    }
+    repick();
+}
 
 void HitTraceProcessor::audition (int index, float gain)
 {
@@ -666,6 +727,7 @@ void HitTraceProcessor::audition (int index, float gain)
     auditionBuffer = std::move (b);
     auditionPos = 0;
     auditionGain = gain;
+    lastAuditionMs = juce::Time::getMillisecondCounter();
 }
 
 void HitTraceProcessor::auditionLane (int lane, float gain)
@@ -682,7 +744,7 @@ void HitTraceProcessor::auditionLane (int lane, float gain)
 void HitTraceProcessor::seekPreview (double seconds)
 {
     const juce::SpinLock::ScopedLockType sl (previewLock);
-    previewPos = juce::jmax (0, (int) (seconds * hostRate));
+    previewPos = juce::jmax (0, (int) ((seconds - sectionStart()) * hostRate));
     previewPosPublic = previewPos;
 }
 
@@ -763,6 +825,8 @@ void HitTraceProcessor::getStateInformation (juce::MemoryBlock& dest)
     {
         juce::ValueTree lt ("Loop");
         lt.setProperty ("file", loop->file.getFullPathName(), nullptr);
+        lt.setProperty ("secStart", secStart, nullptr);
+        lt.setProperty ("secEnd", secEnd, nullptr);
         for (auto& e : edits)
         {
             juce::ValueTree et ("Edit");
@@ -816,6 +880,8 @@ void HitTraceProcessor::setStateInformation (const void* data, int size)
     if (lt.isValid() && juce::File (lt["file"].toString()).existsAsFile())
     {
         loadLoopFile (juce::File (lt["file"].toString()));
+        secStart = (double) lt.getProperty ("secStart", 0.0);
+        secEnd = (double) lt.getProperty ("secEnd", 0.0);
         for (auto et : lt)
         {
             HitEdit e;
@@ -976,10 +1042,17 @@ juce::String HitTraceProcessor::findSoundsInLoop()
                    .getChildFile (juce::File::createLegalFileName (loop->name));
     dir.createDirectory();
 
-    // Toms: highest pitch is Tom 1.
+    // Toms: one per pitch (the one heard most), highest pitch is Tom 1.
     std::vector<size_t> toms;
-    for (size_t i = 0; i < found.size(); ++i) if (found[i].kind == HitDetector::Kind::Tom) toms.push_back (i);
-    std::sort (toms.begin(), toms.end(), [&] (size_t a, size_t b) { return found[a].pitchHz > found[b].pitchHz; });
+    {
+        std::vector<size_t> all;
+        for (size_t i = 0; i < found.size(); ++i) if (found[i].kind == HitDetector::Kind::Tom) all.push_back (i);
+        std::sort (all.begin(), all.end(), [&] (size_t a, size_t b) { return found[a].count > found[b].count; });
+        for (size_t i : all)
+            if (std::none_of (toms.begin(), toms.end(), [&] (size_t t) { return std::abs (std::log (found[t].pitchHz / found[i].pitchHz)) < 0.14; }))
+                toms.push_back (i);
+        std::sort (toms.begin(), toms.end(), [&] (size_t a, size_t b) { return found[a].pitchHz > found[b].pitchHz; });
+    }
 
     std::map<HitDetector::Kind, int> numbering;
     int placed = 0, extra = 0;
@@ -1017,7 +1090,7 @@ juce::String HitTraceProcessor::findSoundsInLoop()
                 case HitDetector::Kind::Tom:
                 {
                     const auto pos = (int) (std::find (toms.begin(), toms.end(), i) - toms.begin());
-                    if (pos < 4) lane = (int) L::Tom1 + pos;
+                    if (pos < (int) toms.size() && pos < 4) lane = (int) L::Tom1 + pos;
                     break;
                 }
                 case HitDetector::Kind::Other:     break;
@@ -1048,7 +1121,7 @@ juce::StringArray HitTraceProcessor::renderAudioToTemp (bool stems) const
     if (loop == nullptr || clip.notes.empty()) return out;
 
     const double sr = loop->sampleRate;
-    const int len = loop->audio.getNumSamples();
+    const int len = juce::jmax (1, (int) ((sectionEnd() - sectionStart()) * sr));
     auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("HitTrace");
     dir.createDirectory();
 
@@ -1080,7 +1153,7 @@ juce::StringArray HitTraceProcessor::renderAudioToTemp (bool stems) const
         auto& bus = buses[key];
         if (bus.getNumSamples() == 0) { bus.setSize (2, len); bus.clear(); }
         const auto& smp = resampled (nn.sample);
-        const int at = (int) std::lround (clip.beatToSeconds (nn.beat) * sr);
+        const int at = (int) std::lround ((clip.beatToSeconds (nn.beat) - sectionStart()) * sr);
         if (at < 0 || at >= len) continue;
         const float g = std::pow (nn.velocity / 127.0f, 2.0f);
         const int take = juce::jmin (smp.getNumSamples(), len - at);

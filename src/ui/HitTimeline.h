@@ -28,6 +28,8 @@ namespace ht
         std::function<void (double seconds, int lane, int newLane, int velocity)> onMoveLane;
         std::function<void (int lane, float gain)> onAudition;
         std::function<void (double seconds)> onSeek;
+        std::function<void (double start, double end)> onSection;   // (0, 0) = the whole loop
+        void setSection (double start, double end) { if (start != secA || end != secB) { secA = start; secB = end; repaint(); } }
 
         void paint (juce::Graphics&) override;
         void mouseMove (const juce::MouseEvent&) override;
@@ -64,6 +66,8 @@ namespace ht
         juce::String busyText, emptyText { "Drop a drum loop or stem here" };
 
         int selected = -1, hoverNote = -1;
+        double secA = 0.0, secB = 0.0;          // section (secB <= secA: whole loop)
+        double dragA = -1.0, dragB = -1.0;      // section being dragged on the waveform
         int dragVelocity = -1, dragStartVelocity = 0;
         bool dragging = false;
     };
