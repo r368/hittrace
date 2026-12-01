@@ -476,6 +476,16 @@ void HitTraceEditor::refresh()
         shownLoopName = loop != nullptr ? loop->name : juce::String();
         timeline.setAudio (loop != nullptr ? &loop->mono : nullptr, loop != nullptr ? loop->mono.size() / analysisRate : 0.0);
         timeline.setOnsets (proc.onsetTimes());
+        // Drum audio in, MIDI out: with no samples on the kit yet, find the drums in the loop straight away.
+        if (loop != nullptr && proc.getSamples().empty() && ! proc.isCapturing())
+        {
+            juce::Component::SafePointer<HitTraceEditor> safe (this);
+            juce::MessageManager::callAsync ([safe]
+            {
+                if (safe != nullptr && safe->proc.getLoop() != nullptr && safe->proc.getSamples().empty())
+                    safe->proc.findSoundsInLoop();
+            });
+        }
     }
     std::vector<int> kitLanes;
     for (auto& smp : proc.getSamples()) if (smp->lane >= 0) kitLanes.push_back (smp->lane);
@@ -483,8 +493,8 @@ void HitTraceEditor::refresh()
     timeline.setBusy (proc.isAnalysing(), "Finding your samples in the loop...");
     timeline.setSection (proc.hasSection() ? proc.sectionStart() : 0.0, proc.hasSection() ? proc.sectionEnd() : 0.0);
     timeline.setEmptyText (proc.isCapturing() ? "Recording this track... press Stop when you're done"
-                                              : "Drag a drum loop or stem here (straight from Ableton's arrangement or browser), "
-                                                "or put HitTrace on the drum track and press Capture");
+                                              : "Drag drum audio here (a loop or stem, straight from Ableton) and it becomes drum MIDI. "
+                                                "Or put HitTrace on the drum track and press Capture");
 
     dragMidi.setEnabledState (! proc.getClip().notes.empty() && ! proc.isAnalysing());
     dragAudio.setEnabledState (! proc.getClip().notes.empty() && ! proc.isAnalysing());
