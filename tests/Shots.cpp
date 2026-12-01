@@ -125,6 +125,51 @@ int main (int argc, char** argv)
         std::printf ("status: %s (analysing %d, result %d)\n", p3->getStatus().toRawUTF8(), (int) p3->isAnalysing(), (int) p3->hasResult());
         pump (3000);
         std::printf ("status later: %s\n", p3->getStatus().toRawUTF8());
+
+        // round 4: other hits of a sound, per-sample match, pick a sound off the waveform, zoom
+        const auto ons = p3->onsetTimes();
+        std::printf ("onsets: %d\n", (int) ons.size());
+        auto hitsOf = [&] (int i) { int c = 0; for (auto& n : p3->getClip().notes) if (n.sample == i) ++c; return c; };
+        for (int i = 0; i < (int) p3->getSamples().size(); ++i)
+        {
+            auto& smp = *p3->getSamples()[(size_t) i];
+            if (smp.examples.size() < 2) continue;
+            const auto err = p3->stepExample (i, 1);
+            for (int k = 0; k < 100 && p3->isAnalysing(); ++k) pump (100);
+            pump (500);
+            for (int k = 0; k < 100 && p3->isAnalysing(); ++k) pump (100);
+            const int base = hitsOf (i);
+            p3->setSampleSensitivity (i, -0.5f);
+            const int strict = hitsOf (i);
+            p3->setSampleSensitivity (i, 0.5f);
+            const int loose = hitsOf (i);
+            p3->setSampleSensitivity (i, 0.0f);
+            std::printf ("sample %s: %d examples, now #%d (%s); hits strict %d / normal %d / loose %d\n", smp.name.toRawUTF8(),
+                         (int) smp.examples.size(), smp.exampleIndex + 1, err.isEmpty() ? "ok" : err.toRawUTF8(), strict, base, loose);
+            break;
+        }
+        if (ons.size() > 4)
+        {
+            const auto err = p3->pickSoundAt (ons[4], (int) gv::Lane::Tom1);
+            const auto& last = *p3->getSamples().back();
+            std::printf ("picked at %.2f: %s -> %s, %d other hits like it\n", ons[4], err.isEmpty() ? last.name.toRawUTF8() : err.toRawUTF8(),
+                         ht::laneLabel (last.lane).toRawUTF8(), (int) last.examples.size() - 1);
+            for (int k = 0; k < 100 && p3->isAnalysing(); ++k) pump (100);
+            pump (500);
+            for (int k = 0; k < 100 && p3->isAnalysing(); ++k) pump (100);
+        }
+        if (auto* e = dynamic_cast<HitTraceEditor*> (ed3.get()))
+            for (auto* c : e->getChildren())
+            {
+                if (auto* t = dynamic_cast<ht::HitTimeline*> (c))
+                {
+                    t->zoomBy (0.3, ons.size() > 4 ? ons[4] : 1.0);
+                    if (ons.size() > 4) t->highlightHit (ons[4]);
+                }
+                if (auto* k = dynamic_cast<ht::KitView*> (c))
+                    if (k->onSelect) { k->setSelected (8); k->onSelect (8); }
+            }
+        pump (300);
         auto img = ed3->createComponentSnapshot (ed3->getLocalBounds(), true, 1.0f);
         juce::PNGImageFormat png;
         auto f3 = out.getChildFile ("04_found.png");

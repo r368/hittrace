@@ -28,6 +28,10 @@ namespace ht
         int lane = laneNone;
         int velLo = 1, velHi = 127;
         float peak = 0.0f;
+        float sensitivity = 0.0f;                // this sample's own offset on top of the drum's (-0.5..0.5)
+        // cut from the loop: the other hits that sounded the same (seconds), and which one this is
+        std::vector<double> examples;
+        int exampleIndex = 0;
     };
 
     struct LoopAudio
@@ -74,7 +78,8 @@ namespace ht
 
 class HitTraceProcessor final : public juce::AudioProcessor,
                                 public juce::ChangeBroadcaster,
-                                private juce::AsyncUpdater
+                                private juce::AsyncUpdater,
+                                private juce::Timer
 {
 public:
     HitTraceProcessor();
@@ -104,7 +109,19 @@ public:
 
     // ---- kit
     const std::vector<std::unique_ptr<ht::KitSample>>& getSamples() const { return samples; }
-    juce::String addSampleFile (const juce::File& f, int lane = ht::laneNone, bool guessLane = true);   // error text or empty
+    juce::String addSampleFile (const juce::File& f, int lane = ht::laneNone, bool guessLane = true, bool splitRanges = true);   // error text or empty
+    void setSampleSensitivity (int index, float offset);
+    // Sounds cut from the loop: use another hit of the same sound as the sample (step -1/+1).
+    juce::String stepExample (int index, int step);
+    // Hear a sample: alone (as cut), or in the loop where it was heard (with what's around it).
+    void auditionInLoop (int index);
+    // Say what the sound at this point of the loop is: it's cut out and added to that drum.
+    juce::String pickSoundAt (double seconds, int lane);
+    std::vector<double> onsetTimes() const { return onsetCache; }
+    void playLoopAt (double seconds, double length = 2.0);
+    // Longer listen to a sound on its own: it plays twice with a short gap.
+    void auditionLong (int index);
+    void hearAloneAt (double seconds);
     void removeSample (int index);
     void setSampleLane (int index, int lane);
     void setSampleRange (int index, int lo, int hi);
@@ -164,8 +181,10 @@ public:
     bool isPreviewPlaying() const { return previewPlaying.load(); }
     double previewSeconds() const;        // position in the loop (seconds)
     void audition (int sampleIndex, float gain = 0.8f);
+    void playBuffer (std::shared_ptr<juce::AudioBuffer<float>> b, float gain);
     void auditionLane (int lane, float gain = 0.8f);   // plays the sample whose range holds this loudness
-    void seekPreview (double seconds);
+    void seekPreview (double seconds);      // moves the playhead; Play starts from there
+    double cueSeconds() const { return cue; }
     // How long since the host last ran the audio (ms). Large while sound is wanted = the host
     // isn't processing this plugin, so nothing can be heard.
     juce::uint32 msSinceAudio() const { return juce::Time::getMillisecondCounter() - lastProcessMs.load(); }
@@ -184,6 +203,7 @@ private:
     friend class Worker;
 
     void handleAsyncUpdate() override;
+    void timerCallback() override;          // sends the analysis once changes settle
     void requestAnalysis();
     void repick();
     void rebuildPreview();
@@ -198,6 +218,11 @@ private:
     std::vector<ht::HitEdit> edits;
     int editGroup = 0;
     double secStart = 0.0, secEnd = 0.0;
+    double cue = 0.0;                       // where Play starts (seconds in the loop)
+    std::vector<double> onsetCache;
+    juce::File foundFolder() const;
+    bool writeWav (const juce::File& f, const std::vector<float>& mono) const;
+    bool reloadSampleAudio (ht::KitSample& s, const juce::File& f);
     std::atomic<juce::uint32> lastProcessMs { 0 };
     juce::uint32 lastAuditionMs = 0;
 

@@ -19,6 +19,7 @@ namespace ht
     void SampleBin::setRows (std::vector<Row> r)
     {
         rows = std::move (r);
+        flash.resize (rows.size(), 0.0f);
         scroll = juce::jlimit (0, juce::jmax (0, (int) rows.size() * rowH - listArea().getHeight()), scroll);
         repaint();
     }
@@ -91,6 +92,15 @@ namespace ht
             g.setColour (hl ? theme::bg3 : (i == hoverRow ? theme::bg2.brighter (0.04f) : theme::bg2));
             g.fillRoundedRectangle (r.toFloat(), 5.0f);
             if (hl) { g.setColour (theme::sig); g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 5.0f, 1.0f); }
+            if (i < (int) flash.size() && flash[(size_t) i] > 0.0f)
+            {
+                // being heard right now: glow in the drum's colour
+                const auto c = row.lane >= 0 ? theme::laneColour (row.lane) : theme::sig;
+                g.setColour (c.withAlpha (0.28f * flash[(size_t) i]));
+                g.fillRoundedRectangle (r.toFloat(), 5.0f);
+                g.setColour (c.withAlpha (flash[(size_t) i]));
+                g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 5.0f, 1.5f);
+            }
 
             auto rr = r.reduced (8, 4);
             // grip

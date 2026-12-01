@@ -5,15 +5,47 @@ namespace ht
     class DrumPanel::Row final : public juce::Component
     {
     public:
-        Row (DrumPanel& o, const SampleInfo& i, bool ranged) : owner (o), info (i), showRange (ranged)
+        Row (DrumPanel& o, const SampleInfo& i, bool ranged, bool ignore) : owner (o), info (i), showRange (ranged), isIgnore (ignore)
         {
-            addAndMakeVisible (play);
-            addAndMakeVisible (remove);
+            for (auto* b : { &play, &remove, &inLoop, &prev, &next, &check })
+                addAndMakeVisible (b);
             play.setButtonText (juce::String::fromUTF8 ("\xe2\x96\xb6"));
-            remove.setButtonText ("Remove");
+            play.setTooltip ("Hear this sample on its own (it plays twice).");
+            remove.setButtonText (juce::String::fromUTF8 ("\xc3\x97"));
             remove.setTooltip ("Take this sample off the drum (it stays in the sample list).");
+            inLoop.setButtonText ("In loop");
+            inLoop.setTooltip ("Hear it in the loop, with whatever is playing around it.");
+            prev.setButtonText (juce::String::fromUTF8 ("\xe2\x80\xb9"));
+            next.setButtonText (juce::String::fromUTF8 ("\xe2\x80\xba"));
+            prev.setTooltip ("Use another hit of this sound from the loop as the sample. Try a few to find the clearest.");
+            next.setTooltip (prev.getTooltip());
+            prev.setEnabled (info.examples > 1);
+            next.setEnabled (info.examples > 1);
+            inLoop.setEnabled (info.fromLoop || info.hits > 0);
+            check.setButtonText ("Check " + juce::String (info.hits));
+            check.setTooltip ("Go through every hit this sample got, one at a time: hear it, keep it, remove it, or say what it really is.");
+            check.setEnabled (info.hits > 0 && ! isIgnore);
             play.onClick = [this] { if (owner.onPlay) owner.onPlay (info.index); };
             remove.onClick = [this] { if (owner.onUnassign) owner.onUnassign (info.index); };
+            inLoop.onClick = [this] { if (owner.onPlayInLoop) owner.onPlayInLoop (info.index); };
+            prev.onClick = [this] { if (owner.onStepExample) owner.onStepExample (info.index, -1); };
+            next.onClick = [this] { if (owner.onStepExample) owner.onStepExample (info.index, 1); };
+            check.onClick = [this] { if (owner.onCheckHits) owner.onCheckHits (info.index); };
+
+            if (! isIgnore)
+            {
+                addAndMakeVisible (match);
+                match.setSliderStyle (juce::Slider::LinearHorizontal);
+                match.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+                match.setRange (-50.0, 50.0, 1.0);
+                match.setDoubleClickReturnValue (true, 0.0);
+                match.getProperties().set ("bipolar", true);
+                match.setValue (info.sensitivity * 100.0, juce::dontSendNotification);
+                match.setTooltip ("How much a hit has to sound like this sample to count as it. Left: stricter, fewer hits. "
+                                  "Right: looser, more hits. Double-click to reset.");
+                match.onValueChange = [this] { info.sensitivity = (float) match.getValue() / 100.0f; repaint(); };
+                match.onDragEnd = [this] { if (owner.onSampleSensitivity) owner.onSampleSensitivity (info.index, info.sensitivity); };
+            }
 
             if (showRange)
             {
@@ -34,16 +66,38 @@ namespace ht
             }
         }
 
+        static int heightFor (bool ranged, bool ignore) { return 6 + 22 + 4 + 22 + (ignore ? 0 : 24) + (ranged ? 24 : 0) + 8; }
+
         void resized() override
         {
             auto b = getLocalBounds().reduced (8, 6);
             auto top = b.removeFromTop (22);
             play.setBounds (top.removeFromLeft (26));
-            remove.setBounds (top.removeFromRight (64));
+            remove.setBounds (top.removeFromRight (24));
+            b.removeFromTop (4);
+            auto mid = b.removeFromTop (22);
+            inLoop.setBounds (mid.removeFromLeft (58));
+            mid.removeFromLeft (6);
+            prev.setBounds (mid.removeFromLeft (22));
+            exampleText = mid.removeFromLeft (44);
+            next.setBounds (mid.removeFromLeft (22));
+            mid.removeFromLeft (6);
+            check.setBounds (mid);
+            if (! isIgnore)
+            {
+                b.removeFromTop (4);
+                auto m = b.removeFromTop (20);
+                matchLabel = m.removeFromLeft (46);
+                matchValue = m.removeFromRight (40);
+                match.setBounds (m);
+            }
             if (showRange)
             {
-                b.removeFromTop (18);
-                range.setBounds (b.removeFromTop (20));
+                b.removeFromTop (4);
+                auto r = b.removeFromTop (20);
+                rangeLabel = r.removeFromLeft (46);
+                rangeValue = r.removeFromRight (40);
+                range.setBounds (r);
             }
         }
 
@@ -52,27 +106,44 @@ namespace ht
             g.setColour (theme::bg2);
             g.fillRoundedRectangle (getLocalBounds().toFloat().reduced (0, 2), 6.0f);
             auto b = getLocalBounds().reduced (8, 6);
-            auto top = b.removeFromTop (22).withTrimmedLeft (32).withTrimmedRight (70);
+            auto top = b.removeFromTop (22).withTrimmedLeft (32).withTrimmedRight (28);
             g.setColour (theme::text);
             g.setFont (theme::font (13.0f, true));
             g.drawText (info.name, top, juce::Justification::centredLeft, true);
+
+            g.setFont (theme::font (11.5f));
+            g.setColour (info.examples > 1 ? theme::text2 : theme::text3);
+            g.drawText (info.examples > 1 ? juce::String (info.exampleIndex + 1) + "/" + juce::String (info.examples) : juce::String ("1/1"),
+                        exampleText, juce::Justification::centred);
+
+            g.setFont (theme::label (9.5f));
+            g.setColour (theme::text3);
+            if (! isIgnore)
+            {
+                g.drawText ("MATCH", matchLabel, juce::Justification::centredLeft);
+                const int v = juce::roundToInt (info.sensitivity * 100.0f);
+                g.setColour (v == 0 ? theme::text3 : theme::sig);
+                g.setFont (theme::font (11.0f, true));
+                g.drawText (v == 0 ? juce::String ("normal") : v < 0 ? "strict " + juce::String (-v) : "loose " + juce::String (v),
+                            matchValue, juce::Justification::centredRight);
+            }
             if (showRange)
             {
-                auto lab = b.removeFromTop (18);
                 g.setColour (theme::text3);
                 g.setFont (theme::label (9.5f));
-                g.drawText ("VELOCITY RANGE", lab, juce::Justification::centredLeft);
+                g.drawText ("VELOCITY", rangeLabel, juce::Justification::centredLeft);
                 g.setColour (theme::sig);
-                g.setFont (theme::font (12.0f, true));
-                g.drawText (juce::String (info.lo) + " - " + juce::String (info.hi), lab, juce::Justification::centredRight);
+                g.setFont (theme::font (11.0f, true));
+                g.drawText (juce::String (info.lo) + "-" + juce::String (info.hi), rangeValue, juce::Justification::centredRight);
             }
         }
 
         DrumPanel& owner;
         SampleInfo info;
-        bool showRange;
-        juce::TextButton play, remove;
-        juce::Slider range;
+        bool showRange, isIgnore;
+        juce::TextButton play, remove, inLoop, prev, next, check;
+        juce::Slider match, range;
+        juce::Rectangle<int> exampleText, matchLabel, matchValue, rangeLabel, rangeValue;
     };
 
     DrumPanel::DrumPanel()
@@ -88,11 +159,16 @@ namespace ht
         sens.onDragEnd = [this] { if (onLaneSensitivity && state.lane >= 0) onLaneSensitivity (state.lane, (float) sens.getValue() / 100.0f); };
         sens.onValueChange = [this] { if (! sens.isMouseButtonDown() && onLaneSensitivity && state.lane >= 0) onLaneSensitivity (state.lane, (float) sens.getValue() / 100.0f); };
 
+        addAndMakeVisible (rowView);
+        rowView.setViewedComponent (&rowHolder, false);
+        rowView.setScrollBarsShown (true, false);
+        rowView.setScrollBarThickness (8);
+
         addChildComponent (addButton);
         addButton.onClick = [this] { if (onAddToLane) onAddToLane (state.isIgnore ? -2 : state.lane); };
     }
 
-    DrumPanel::~DrumPanel() = default;
+    DrumPanel::~DrumPanel() { rows.clear(); }
 
     void DrumPanel::clear()
     {
@@ -123,7 +199,7 @@ namespace ht
 
         rows.clear();
         for (auto& info : s.samples)
-            addAndMakeVisible (rows.add (new Row (*this, info, ! s.isIgnore && s.samples.size() > 1)));
+            rowHolder.addAndMakeVisible (rows.add (new Row (*this, info, ! s.isIgnore && s.samples.size() > 1, s.isIgnore)));
 
         sens.setVisible (! s.isIgnore);
         sens.setValue (s.laneSensitivity * 100.0, juce::dontSendNotification);
@@ -148,14 +224,19 @@ namespace ht
             b.removeFromTop (10);
         }
         b.removeFromTop (18);
-        const int rh = rows.size() > 1 ? 66 : 38;
-        for (auto* r : rows)
-            r->setBounds (b.removeFromTop (rh));
-        b.removeFromTop (6);
-        addButton.setBounds (b.removeFromTop (28));
-        b.removeFromTop (14);
-        infoY = b.getY();
-        sens.setBounds (b.getX(), infoY + 16, 96, 84);
+        // bottom: add button, then the drum's own sensitivity and info
+        auto bottom = b.removeFromBottom (state.isIgnore ? 34 : 34 + 112);
+        addButton.setBounds (bottom.removeFromTop (28));
+        bottom.removeFromTop (12);
+        infoY = bottom.getY();
+        sens.setBounds (bottom.getX(), infoY + 16, 96, 84);
+
+        const int rh = Row::heightFor (! state.isIgnore && rows.size() > 1, state.isIgnore);
+        rowView.setBounds (b);
+        const bool scroll = rows.size() * rh > b.getHeight();
+        rowHolder.setSize (b.getWidth() - (scroll ? 10 : 0), rows.size() * rh);
+        for (int i = 0; i < rows.size(); ++i)
+            rows[i]->setBounds (0, i * rh, rowHolder.getWidth(), rh);
     }
 
     void DrumPanel::paint (juce::Graphics& g)

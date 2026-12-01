@@ -17,7 +17,20 @@ namespace ht
         void setAudio (const std::vector<float>* mono, double seconds);
         // lanes: every drum that has a sample (rows are shown even with no hits, so you can add some)
         void setClip (const Clip& c, std::vector<int> lanesToShow, int gridStepsPerBeat, std::function<juce::String (int lane)> laneName);
-        void setPlayhead (double seconds) { if (std::abs (seconds - playhead) > 1.0e-4) { playhead = seconds; repaint(); } }
+        // playing: moving line; stopped: where Play will start
+        void setPlayhead (double seconds, bool isPlaying)
+        {
+            if (std::abs (seconds - playhead) > 1.0e-4 || isPlaying != playing)
+            {
+                // zoomed in and playing: turn the page when the playhead runs off the view
+                if (isPlaying && viewLen < duration && seconds >= 0.0 && (seconds > viewStart + viewLen || seconds < viewStart))
+                {
+                    viewStart = seconds;
+                    clampView();
+                }
+                playhead = seconds; playing = isPlaying; repaint();
+            }
+        }
         void setBusy (bool b, const juce::String& text) { busy = b; busyText = text; repaint(); }
         void setEmptyText (const juce::String& t) { emptyText = t; repaint(); }
         bool fileHover = false;
@@ -31,6 +44,19 @@ namespace ht
         std::function<void (double start, double end)> onSection;   // (0, 0) = the whole loop
         void setSection (double start, double end) { if (start != secA || end != secB) { secA = start; secB = end; repaint(); } }
 
+        // picking a sound off the waveform
+        void setOnsets (std::vector<double> o) { onsets = std::move (o); repaint(); }
+        std::function<void (double seconds)> onHearAlone, onHearInLoop;
+        std::function<void (double seconds, int lane)> onPickSound;
+        std::vector<int> allLanes;              // every drum you can say a sound is
+        void highlightHit (double seconds);     // e.g. the hit being checked
+
+        // zoom: how much of the loop is in view
+        void zoomBy (double factor, double aroundSeconds);
+        void zoomToFit();
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+        void mouseMagnify (const juce::MouseEvent&, float scale) override;
+        void resized() override;
         void paint (juce::Graphics&) override;
         void mouseMove (const juce::MouseEvent&) override;
         void mouseExit (const juce::MouseEvent&) override;
@@ -53,8 +79,17 @@ namespace ht
         int noteAt (const Layout& l, juce::Point<float> p) const;      // index into clip.notes, or -1
         double snappedSeconds (double sec) const;
         void showMenu (int note, int row, double sec);
+        void showWaveMenu (double sec);
+        int hitRegionAt (double sec) const;     // index into onsets of the hit sounding at sec, or -1
+        double viewEnd() const { return viewStart + viewLen; }
+        void clampView();
 
-        std::vector<float> peaks;   // max abs per column block
+        std::vector<float> peaks;   // max abs per 128 samples
+        std::vector<float> mono;    // for drawing close up
+        std::vector<double> onsets;
+        int litHit = -1;            // hit highlighted on the waveform
+        double viewStart = 0.0, viewLen = 0.0;
+        juce::TextButton zoomOut { "-" }, zoomIn { "+" }, zoomFit { "Fit" };
         double duration = 0.0;
         Clip clip;
         int grid = 4;
@@ -62,6 +97,7 @@ namespace ht
         std::vector<juce::String> laneNames;
         std::function<juce::String (int)> nameOf;
         double playhead = -1.0;
+        bool playing = false;
         bool busy = false;
         juce::String busyText, emptyText { "Drop a drum loop or stem here" };
 

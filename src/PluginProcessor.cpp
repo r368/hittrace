@@ -105,6 +105,7 @@ HitTraceProcessor::HitTraceProcessor()
 
 HitTraceProcessor::~HitTraceProcessor()
 {
+    stopTimer();
     cancelPendingUpdate();
     worker.reset();
 }
@@ -256,7 +257,7 @@ void HitTraceProcessor::resampleForHost (KitSample& s) const
 }
 
 // ============================================================================ kit
-juce::String HitTraceProcessor::addSampleFile (const juce::File& f, int lane, bool guessLane)
+juce::String HitTraceProcessor::addSampleFile (const juce::File& f, int lane, bool guessLane, bool splitRanges)
 {
     auto s = std::make_unique<KitSample>();
     juce::String err;
@@ -276,7 +277,7 @@ juce::String HitTraceProcessor::addSampleFile (const juce::File& f, int lane, bo
         s->lane = (int) guessed;
 
     // A second sample on a drum: split the velocity range between them (user can change it).
-    if (s->lane >= 0)
+    if (s->lane >= 0 && splitRanges)
     {
         auto same = samplesOnLane (s->lane);
         if (! same.empty())
@@ -353,6 +354,15 @@ juce::ValueTree HitTraceProcessor::kitTree() const
         t.setProperty ("lane", s->lane, nullptr);
         t.setProperty ("lo", s->velLo, nullptr);
         t.setProperty ("hi", s->velHi, nullptr);
+        t.setProperty ("sens", s->sensitivity, nullptr);
+        t.setProperty ("name", s->name, nullptr);
+        if (! s->examples.empty())
+        {
+            juce::StringArray ex;
+            for (auto e : s->examples) ex.add (juce::String (e, 4));
+            t.setProperty ("examples", ex.joinIntoString (","), nullptr);
+            t.setProperty ("example", s->exampleIndex, nullptr);
+        }
         kit.appendChild (t, nullptr);
     }
     return kit;
@@ -368,8 +378,13 @@ void HitTraceProcessor::restoreKit (const juce::ValueTree& kit)
         if (! f.existsAsFile()) { missing.add (f.getFileName()); continue; }
         const int lane = (int) t.getProperty ("lane", laneNone);
         if (addSampleFile (f, lane, false).isNotEmpty()) { missing.add (f.getFileName()); continue; }
-        samples.back()->velLo = (int) t.getProperty ("lo", 1);
-        samples.back()->velHi = (int) t.getProperty ("hi", 127);
+        auto& back = *samples.back();
+        back.velLo = (int) t.getProperty ("lo", 1);
+        back.velHi = (int) t.getProperty ("hi", 127);
+        back.sensitivity = (float) t.getProperty ("sens", 0.0f);
+        if (t.hasProperty ("name")) back.name = t["name"].toString();
+        for (auto& e : juce::StringArray::fromTokens (t["examples"].toString(), ",", "")) back.examples.push_back (e.getDoubleValue());
+        back.exampleIndex = juce::jlimit (0, juce::jmax (0, (int) back.examples.size() - 1), (int) t.getProperty ("example", 0));
     }
     if (! missing.isEmpty())
         status = "Couldn't find: " + missing.joinIntoString (", ");
@@ -405,8 +420,9 @@ juce::String HitTraceProcessor::loadLoopFile (const juce::File& f)
     l->mono = toAnalysisMono (l->audio, l->sampleRate);
     loop = std::move (l);
     loopAtHost.reset();
+    onsetCache = HitDetector::onsets (loop->mono);
     edits.clear();
-    secStart = secEnd = 0.0;
+    secStart = secEnd = cue = 0.0;
     lastFolder = f.getParentDirectory();
     setPreviewPlaying (false);
     requestAnalysis();
@@ -417,8 +433,9 @@ juce::String HitTraceProcessor::loadLoopFile (const juce::File& f)
 void HitTraceProcessor::clearLoop()
 {
     loop.reset();
+    onsetCache.clear();
     edits.clear();
-    secStart = secEnd = 0.0;
+    secStart = secEnd = cue = 0.0;
     loopAtHost.reset();
     setPreviewPlaying (false);
     analysis = {};
@@ -457,12 +474,27 @@ void HitTraceProcessor::requestAnalysis()
 {
     if (loop == nullptr)
     {
+        stopTimer();
+        analysing = false;
         analysis = {};
         hits.clear();
         clip = {};
         rebuildPreview();
         return;
     }
+
+    // Wait a moment before analysing: adding several samples (or Find sounds) then runs
+    // one analysis instead of one per sample. The last result stays on screen meanwhile.
+    analysing = true;
+    status = "Listening for your samples in the loop...";
+    startTimer (300);
+    sendChangeMessage();
+}
+
+void HitTraceProcessor::timerCallback()
+{
+    stopTimer();
+    if (loop == nullptr) { analysing = false; return; }
 
     Worker::Job job;
     job.loopMono = loop->mono;
@@ -479,10 +511,7 @@ void HitTraceProcessor::requestAnalysis()
     }
     job.options.otherInstruments = settings.otherInstruments;
     job.id = ++requestId;
-    analysing = true;
-    status = "Listening for your samples in the loop...";
     worker->submit (std::move (job));
-    sendChangeMessage();
 }
 
 void HitTraceProcessor::handleAsyncUpdate()
@@ -516,8 +545,9 @@ void HitTraceProcessor::handleAsyncUpdate()
             l->mono = toAnalysisMono (l->audio, l->sampleRate);
             loop = std::move (l);
             loopAtHost.reset();
+            onsetCache = HitDetector::onsets (loop->mono);
             edits.clear();
-            secStart = secEnd = 0.0;
+            secStart = secEnd = cue = 0.0;
             requestAnalysis();
         }
     }
@@ -555,6 +585,7 @@ void HitTraceProcessor::repick()
     ps.sensitivity = settings.sensitivity;
     ps.dynamicsDb = settings.dynamicsDb;
     for (int l = 0; l < gv::numLanes; ++l) ps.drumSensitivity[(size_t) l] = settings.laneSensitivity[(size_t) l];
+    for (auto& smp : samples) ps.sampleSensitivity.push_back (smp->sensitivity);
     hits = HitDetector::pick (analysis, ps);
     hits.erase (std::remove_if (hits.begin(), hits.end(), [] (const HitDetector::Hit& h) { return h.drum < 0 || h.drum >= gv::numLanes; }),
                 hits.end());
@@ -679,9 +710,11 @@ void HitTraceProcessor::setPreviewPlaying (bool shouldPlay)
 {
     if (shouldPlay)
     {
+        // start from the playhead (if it's inside the part being played)
+        const double from = cue >= sectionStart() && cue < sectionEnd() - 0.05 ? cue - sectionStart() : 0.0;
         const juce::SpinLock::ScopedLockType sl (previewLock);
-        previewPos = 0;
-        previewPosPublic = 0;
+        previewPos = (int) (from * hostRate);
+        previewPosPublic = previewPos;
     }
     previewPlaying = shouldPlay && loop != nullptr;
     sendChangeMessage();
@@ -710,6 +743,7 @@ void HitTraceProcessor::setSection (double startSeconds, double endSeconds)
     if (b - a < 0.1 || (a <= 0.001 && b >= total - 0.001)) a = b = 0.0;   // the whole loop
     secStart = a;
     secEnd = b;
+    cue = a;
     {
         const juce::SpinLock::ScopedLockType sl (previewLock);
         previewPos = 0;
@@ -743,6 +777,8 @@ void HitTraceProcessor::auditionLane (int lane, float gain)
 
 void HitTraceProcessor::seekPreview (double seconds)
 {
+    cue = juce::jlimit (sectionStart(), sectionEnd(), seconds);
+    sendChangeMessage();
     const juce::SpinLock::ScopedLockType sl (previewLock);
     previewPos = juce::jmax (0, (int) ((seconds - sectionStart()) * hostRate));
     previewPosPublic = previewPos;
@@ -1101,6 +1137,7 @@ juce::String HitTraceProcessor::findSoundsInLoop()
         if (addSampleFile (file, lane, false).isEmpty())
         {
             samples.back()->name = name + " (from loop)";
+            samples.back()->examples = f.examples;
             if (lane >= 0) ++placed; else ++extra;
         }
     }
@@ -1180,6 +1217,170 @@ juce::StringArray HitTraceProcessor::renderAudioToTemp (bool stems) const
         out.add (file.getFullPathName());
     }
     return out;
+}
+
+// ============================================================================ sounds from the loop
+juce::File HitTraceProcessor::foundFolder() const
+{
+    auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                   .getChildFile ("HitTrace").getChildFile ("Found sounds")
+                   .getChildFile (juce::File::createLegalFileName (loop != nullptr ? loop->name : juce::String ("Loop")));
+    dir.createDirectory();
+    return dir;
+}
+
+bool HitTraceProcessor::writeWav (const juce::File& f, const std::vector<float>& mono) const
+{
+    juce::AudioBuffer<float> b (1, (int) mono.size());
+    b.copyFrom (0, 0, mono.data(), (int) mono.size());
+    f.deleteFile();
+    std::unique_ptr<juce::OutputStream> os (f.createOutputStream().release());
+    if (os == nullptr) return false;
+    juce::WavAudioFormat wav;
+    auto opts = juce::AudioFormatWriterOptions{}.withSampleRate (analysisRate).withNumChannels (1).withBitsPerSample (24);
+    auto w = wav.createWriterFor (os, opts);
+    if (w == nullptr) return false;
+    return w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+}
+
+bool HitTraceProcessor::reloadSampleAudio (KitSample& s, const juce::File& f)
+{
+    juce::String err;
+    juce::AudioBuffer<float> audio;
+    double sr = 44100.0;
+    if (! readAudio (f, maxOneShotSeconds, audio, sr, err)) return false;
+    s.audio = std::move (audio);
+    s.sampleRate = sr;
+    s.mono = toAnalysisMono (s.audio, s.sampleRate);
+    s.peak = s.audio.getMagnitude (0, s.audio.getNumSamples());
+    s.atHostRate.setSize (0, 0);
+    return true;
+}
+
+void HitTraceProcessor::setSampleSensitivity (int index, float offset)
+{
+    if (! juce::isPositiveAndBelow (index, (int) samples.size())) return;
+    samples[(size_t) index]->sensitivity = juce::jlimit (-0.5f, 0.5f, offset);
+    repick();
+}
+
+juce::String HitTraceProcessor::stepExample (int index, int step)
+{
+    if (! juce::isPositiveAndBelow (index, (int) samples.size()) || loop == nullptr) return "Load the loop it came from first.";
+    auto& s = *samples[(size_t) index];
+    if (s.examples.size() < 2) return "This sound was only heard once.";
+    const int count = (int) s.examples.size();
+    for (int tries = 0; tries < count; ++tries)
+    {
+        s.exampleIndex = ((s.exampleIndex + step) % count + count) % count;
+        const auto cut = HitDetector::cutSoundAt (loop->mono, s.examples[(size_t) s.exampleIndex]);
+        if (cut.empty()) continue;
+        if (! writeWav (s.file, cut) || ! reloadSampleAudio (s, s.file)) return "Couldn't write " + s.file.getFileName();
+        audition (index);
+        requestAnalysis();
+        sendChangeMessage();
+        return {};
+    }
+    return "Couldn't cut another example out of the loop.";
+}
+
+void HitTraceProcessor::playLoopAt (double seconds, double length)
+{
+    if (loop == nullptr) return;
+    if (loopAtHost == nullptr) rebuildPreview();
+    if (loopAtHost == nullptr) return;
+    const int from = juce::jlimit (0, loopAtHost->getNumSamples(), (int) ((seconds - 0.03) * hostRate));
+    const int len = juce::jmin (loopAtHost->getNumSamples() - from, (int) (length * hostRate));
+    if (len <= 0) return;
+    auto b = std::make_shared<juce::AudioBuffer<float>> (loopAtHost->getNumChannels(), len);
+    for (int c = 0; c < b->getNumChannels(); ++c) b->copyFrom (c, 0, *loopAtHost, c, from, len);
+    const int fade = juce::jmin (len / 4, (int) (0.02 * hostRate));
+    b->applyGainRamp (len - fade, fade, 1.0f, 0.0f);
+    const juce::SpinLock::ScopedLockType sl (auditionLock);
+    auditionBuffer = std::move (b);
+    auditionPos = 0;
+    auditionGain = 1.0f;
+    lastAuditionMs = juce::Time::getMillisecondCounter();
+}
+
+void HitTraceProcessor::playBuffer (std::shared_ptr<juce::AudioBuffer<float>> b, float gain)
+{
+    const juce::SpinLock::ScopedLockType sl (auditionLock);
+    auditionBuffer = std::move (b);
+    auditionPos = 0;
+    auditionGain = gain;
+    lastAuditionMs = juce::Time::getMillisecondCounter();
+}
+
+static std::shared_ptr<juce::AudioBuffer<float>> twice (const juce::AudioBuffer<float>& one, double rate)
+{
+    const int gap = (int) (0.4 * rate), n = one.getNumSamples();
+    auto b = std::make_shared<juce::AudioBuffer<float>> (juce::jmax (1, one.getNumChannels()), n * 2 + gap);
+    b->clear();
+    for (int c = 0; c < b->getNumChannels(); ++c)
+    {
+        b->copyFrom (c, 0, one, juce::jmin (c, one.getNumChannels() - 1), 0, n);
+        b->copyFrom (c, n + gap, one, juce::jmin (c, one.getNumChannels() - 1), 0, n);
+    }
+    return b;
+}
+
+void HitTraceProcessor::auditionLong (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) samples.size())) return;
+    auto& s = *samples[(size_t) index];
+    resampleForHost (s);
+    playBuffer (twice (s.atHostRate, hostRate), 0.8f);
+}
+
+void HitTraceProcessor::hearAloneAt (double seconds)
+{
+    if (loop == nullptr) return;
+    auto cut = HitDetector::cutSoundAt (loop->mono, seconds);
+    if (cut.empty()) return;
+    const double ratio = analysisRate / hostRate;
+    const int outLen = juce::jmax (1, (int) (cut.size() / ratio));
+    juce::AudioBuffer<float> one (1, outLen);
+    cut.resize (cut.size() + 16, 0.0f);
+    juce::LagrangeInterpolator li;
+    li.process (ratio, cut.data(), one.getWritePointer (0), outLen);
+    playBuffer (twice (one, hostRate), 0.9f);
+}
+
+void HitTraceProcessor::auditionInLoop (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) samples.size()) || loop == nullptr) return;
+    const auto& s = *samples[(size_t) index];
+    double at = -1.0;
+    if (! s.examples.empty()) at = s.examples[(size_t) juce::jlimit (0, (int) s.examples.size() - 1, s.exampleIndex)];
+    else
+        for (auto& n : clip.notes) if (n.sample == index) { at = n.seconds; break; }   // its first hit in the loop
+    if (at >= 0.0) playLoopAt (at);
+}
+
+juce::String HitTraceProcessor::pickSoundAt (double seconds, int lane)
+{
+    if (loop == nullptr) return "Load a loop first.";
+    double start = seconds;
+    const auto cut = HitDetector::cutSoundAt (loop->mono, seconds, &start);
+    if (cut.empty()) return "There's no clear hit there. Click right on the start of a sound.";
+    const auto laneText = lane == laneIgnore ? juce::String ("Not a drum") : gv::laneName ((gv::Lane) lane);
+    auto dir = foundFolder();
+    auto file = dir.getNonexistentChildFile ("Picked " + juce::File::createLegalFileName (laneText), ".wav", false);
+    if (! writeWav (file, cut)) return "Couldn't save the sound.";
+    if (auto err = addSampleFile (file, lane, false, false); err.isNotEmpty()) return err;
+    auto& s = *samples.back();
+    s.name = laneText + " (picked at " + juce::String (start, 2) + " s)";
+    // other hits that sound like it, so you can flip to a cleaner one
+    s.examples = { start };
+    for (auto& f : HitDetector::findSounds (std::vector<float> (loop->mono.begin(), loop->mono.begin() + (long) juce::jmin (loop->mono.size(), (size_t) (40.0 * analysisRate))), 12))
+        if (std::any_of (f.examples.begin(), f.examples.end(), [&] (double e) { return std::abs (e - start) < 0.03; }))
+        {
+            for (auto e : f.examples) if (std::abs (e - start) >= 0.03) s.examples.push_back (e);
+            break;
+        }
+    sendChangeMessage();
+    return {};
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new HitTraceProcessor(); }

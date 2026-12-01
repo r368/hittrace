@@ -95,6 +95,7 @@ namespace ht
         {
             float sensitivity = 0.5f;                 // 0 = only clear hits, 1 = ghost notes and quiet bleed too
             std::array<float, 64> drumSensitivity;    // per drum offset (-0.5 .. +0.5), indexed by drum id
+            std::vector<float> sampleSensitivity;     // per sample offset (-0.5 .. +0.5), indexed like the samples
             float dynamicsDb = 30.0f;                 // this many dB below a sample's loudest hit = bottom of its range
 
             PickSettings() { drumSensitivity.fill (0.0f); }
@@ -126,8 +127,15 @@ namespace ht
             float pitchHz = 0.0f;      // strongest low band (orders toms)
             bool  primary = false;     // the cleanest sound of its kind (others may have a second drum in them)
             int   bandwidth = 0;       // bands within 30 dB of its loudest band
+            std::vector<double> examples;   // where each hit of this sound starts (s), the cleanest first
         };
         static std::vector<FoundSound> findSounds (const std::vector<float>& loopMono, int maxSounds = 10);
         static juce::String kindName (Kind k);
+
+        // Cuts out the one hit that starts near `seconds` (until the next hit, tail rebuilt if
+        // it was cut off). Returns empty if there's no hit there. startOut: where it starts (s).
+        static std::vector<float> cutSoundAt (const std::vector<float>& loopMono, double seconds, double* startOut = nullptr);
+        // Where hits start in the loop (seconds), for picking sounds off the waveform.
+        static std::vector<double> onsets (const std::vector<float>& loopMono);
     };
 }

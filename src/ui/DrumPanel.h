@@ -10,7 +10,14 @@ namespace ht
     class DrumPanel final : public juce::Component
     {
     public:
-        struct SampleInfo { int index; juce::String name; int lo, hi; };
+        struct SampleInfo
+        {
+            int index; juce::String name; int lo, hi;
+            int examples = 0, exampleIndex = 0;   // other hits of this sound in the loop (cut-out samples)
+            float sensitivity = 0.0f;             // this sample's own match offset
+            int hits = 0;                         // hits it got
+            bool fromLoop = false;
+        };
 
         struct State
         {
@@ -34,6 +41,9 @@ namespace ht
         std::function<void (int sampleIndex, int lo, int hi)> onRange;
         std::function<void (int sampleIndex)> onPlay, onUnassign;
         std::function<void (int lane, float value)> onLaneSensitivity;
+        std::function<void (int sampleIndex)> onPlayInLoop, onCheckHits;
+        std::function<void (int sampleIndex, int step)> onStepExample;
+        std::function<void (int sampleIndex, float value)> onSampleSensitivity;
 
         void paint (juce::Graphics&) override;
         void resized() override;
@@ -44,6 +54,8 @@ namespace ht
         bool hasState = false;
         juce::OwnedArray<juce::TextButton> tabs;
         juce::OwnedArray<Row> rows;
+        juce::Viewport rowView;
+        juce::Component rowHolder;
         juce::Slider sens { juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow };
         juce::TextButton addButton { "Add sample to this drum" };
         int infoY = 0;

@@ -692,9 +692,10 @@ namespace ht
         std::vector<Hit> hits;
         if (! a.valid) return hits;
 
-        auto sensFor = [&] (int drum)
+        auto sensFor = [&] (int drum, int sample)
         {
-            const float off = juce::isPositiveAndBelow (drum, (int) s.drumSensitivity.size()) ? s.drumSensitivity[(size_t) drum] : 0.0f;
+            float off = juce::isPositiveAndBelow (drum, (int) s.drumSensitivity.size()) ? s.drumSensitivity[(size_t) drum] : 0.0f;
+            if (juce::isPositiveAndBelow (sample, (int) s.sampleSensitivity.size())) off += s.sampleSensitivity[(size_t) sample];
             return juce::jlimit (0.0f, 1.0f, s.sensitivity + off);
         };
 
@@ -712,7 +713,7 @@ namespace ht
         for (auto& c : a.candidates)
             for (auto& d : c.drums)
             {
-                const float sv = sensFor (d.drum);
+                const float sv = sensFor (d.drum, d.sample);
                 const float shareMin = 0.32f - 0.26f * sv;
                 const float covMin   = 0.60f - 0.35f * sv;
                 const float floorDb  = -(8.0f + 40.0f * sv);
@@ -1104,6 +1105,17 @@ namespace ht
 
             FoundSound f;
             f.count = (int) cl.size();
+            {
+                std::vector<std::pair<double, double>> ranked;   // score, seconds
+                for (int i : cl)
+                {
+                    const auto& m = segs[(size_t) i];
+                    const double sc = std::sqrt (m.loud) * std::min (m.gap, 0.4) / (1.0 + 20.0 * m.bleed) * std::pow (0.8, m.bandwidth - narrowest);
+                    ranked.push_back ({ i == rep ? 1.0e30 : sc, (m.start - padSamples) / analysisRate });
+                }
+                std::sort (ranked.begin(), ranked.end(), [] (const auto& a, const auto& b) { return a.first > b.first; });
+                for (auto& r : ranked) f.examples.push_back (r.second);
+            }
             f.mono.assign (x.begin() + s.start, x.begin() + s.end);
             extendTail (f.mono);
             const int fade = juce::jmin ((int) f.mono.size() / 4, (int) (0.006 * analysisRate));
@@ -1211,6 +1223,88 @@ namespace ht
         });
         for (size_t i = 0; i < out.size(); ++i)
             out[i].primary = i == 0 || out[i].kind != out[i - 1].kind;
+        return out;
+    }
+}
+
+namespace ht
+{
+    std::vector<double> HitDetector::onsets (const std::vector<float>& loopMono)
+    {
+        std::vector<double> out;
+        if (loopMono.empty()) return out;
+        const auto x = padded (loopMono);
+        const auto flux = Spectrogram::compute (x).flux();
+        float maxF = 0.0f;
+        for (auto v : flux) maxF = std::max (maxF, v);
+        for (int c : findCandidates (flux))
+            if (flux[(size_t) c] >= 0.04f * maxF)
+                out.push_back (std::max (0.0, ((double) c * hopSize - padSamples) / analysisRate));
+        return out;
+    }
+
+    std::vector<float> HitDetector::cutSoundAt (const std::vector<float>& loopMono, double seconds, double* startOut)
+    {
+        const int total = (int) loopMono.size();
+        const int from = juce::jlimit (0, total, (int) ((seconds - 0.15) * analysisRate));
+        const int to = juce::jlimit (from, total, (int) ((seconds + 1.6) * analysisRate));
+        if (to - from < (int) (0.1 * analysisRate)) return {};
+
+        const std::vector<float> part (loopMono.begin() + from, loopMono.begin() + to);
+        const auto x = padded (part);
+        const int n = (int) x.size();
+        const auto flux = Spectrogram::compute (x).flux();
+        const auto cands = findCandidates (flux);
+        if (cands.empty()) return {};
+        float maxF = 0.0f;
+        for (auto v : flux) maxF = std::max (maxF, v);
+
+        // the hit nearest to where you clicked
+        const double want = (seconds - from / analysisRate) * analysisRate + padSamples;
+        size_t ci = 0;
+        double bestD = 1.0e30;
+        for (size_t i = 0; i < cands.size(); ++i)
+        {
+            const double d = std::abs ((double) cands[i] * hopSize - want);
+            if (d < bestD && flux[(size_t) cands[i]] >= 0.04f * maxF) { bestD = d; ci = i; }
+        }
+        if (bestD > 0.12 * analysisRate) return {};
+        const int c = cands[ci];
+
+        constexpr int blk = 64;
+        const int w0 = juce::jmax (padSamples, c * hopSize - 3 * fftSize / 4), w1 = juce::jmin (n - blk, c * hopSize + hopSize);
+        int start = juce::jmax (padSamples, c * hopSize - fftSize / 2);
+        if (w1 - w0 >= 4 * blk)
+        {
+            std::vector<double> e;
+            double eMax = 0.0;
+            for (int i = w0; i + blk <= w1 + blk; i += blk / 2)
+            {
+                double v = 0.0;
+                for (int k = 0; k < blk; ++k) { const double q = x[(size_t) (i + k)]; v += q * q; }
+                e.push_back (v);
+                eMax = std::max (eMax, v);
+            }
+            int jumpAt = 2;
+            double bestJump = 0.0;
+            for (size_t k = 2; k < e.size(); ++k)
+            {
+                if (e[k] < 0.02 * eMax) continue;
+                const double jump = e[k] / (e[k - 2] + 1.0e-4 * eMax);
+                if (jump > bestJump) { bestJump = jump; jumpAt = (int) k; }
+            }
+            start = juce::jmax (padSamples, w0 + (jumpAt - 2) * (blk / 2));
+        }
+        int end = juce::jmin (n - fftSize, start + (int) (1.5 * analysisRate));
+        for (size_t k = ci + 1; k < cands.size(); ++k)
+            if (flux[(size_t) cands[k]] >= 0.08f * maxF) { end = juce::jmin (end, (cands[k] - 2) * hopSize); break; }
+        if (end - start < (int) (0.03 * analysisRate)) return {};
+
+        std::vector<float> out (x.begin() + start, x.begin() + end);
+        extendTail (out);
+        const int fade = juce::jmin ((int) out.size() / 4, (int) (0.006 * analysisRate));
+        for (int i = 0; i < fade; ++i) out[out.size() - 1 - (size_t) i] *= (float) i / (float) fade;
+        if (startOut != nullptr) *startOut = (from + start - padSamples) / analysisRate;
         return out;
     }
 }

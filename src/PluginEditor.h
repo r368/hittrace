@@ -34,6 +34,7 @@ private:
     void timerCallback() override;
     void refresh();
     void refreshDrumPanel();
+    void checkHits (int sampleIndex);
     void refreshControls();
     void pushSettings();
     DropTarget targetAt (juce::Point<int> p, int* piece = nullptr) const;

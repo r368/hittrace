@@ -15,6 +15,20 @@ namespace ht
 
         void setRows (std::vector<Row> r);
         void setHighlightLane (int lane) { if (highlight != lane) { highlight = lane; repaint(); } }
+        // Light a sample up as it's heard (fades by itself).
+        void flashSample (int index, float amount = 1.0f)
+        {
+            if (! juce::isPositiveAndBelow (index, (int) rows.size())) return;
+            if ((int) flash.size() != (int) rows.size()) flash.assign (rows.size(), 0.0f);
+            flash[(size_t) index] = std::max (flash[(size_t) index], juce::jlimit (0.35f, 1.0f, amount));
+            repaint();
+        }
+        void fadeFlashes()
+        {
+            bool any = false;
+            for (auto& f : flash) if (f > 0.0f) { f = std::max (0.0f, f - 0.07f); any = true; }
+            if (any) repaint();
+        }
 
         std::function<void (int index)> onPlay, onRemove, onClick;
         std::function<void()> onAdd, onSaveKit, onLoadKit, onClear;
@@ -35,6 +49,7 @@ namespace ht
         int rowAt (juce::Point<int> p) const;
 
         std::vector<Row> rows;
+        std::vector<float> flash;
         int highlight = -100, hoverRow = -1, pressedRow = -1, scroll = 0;
         bool dragging = false;
         static constexpr int rowH = 40;

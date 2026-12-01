@@ -57,6 +57,12 @@ Sounds in the loop that aren't drums (a bass note, a vocal) can be loaded and dr
 **Not a drum (ignore)**: they help the fit and never become MIDI. For full mixes, turn on
 **Loop has other instruments**. *Save kit* / *Load kit* keep a sample set for next time.
 
+### Checking sounds by ear
+
+- **Zoom:** Ctrl + mouse wheel over the waveform (or the - / + / Fit buttons). The plain wheel scrolls.
+- **Pick a sound off the waveform:** click a sound to light it up, right-click it for *Hear it alone*, *Hear it in the loop*, or *This sound is a... (drum)*. That cuts it out and adds it as a sample on that drum.
+- **Each sample on a drum** has ▶ (hear it alone, twice), *In loop* (hear it where it was played), ‹ n/N › (use another hit of the same sound from the loop as the sample, to find the cleanest one), a **Match** slider (stricter = fewer hits, looser = more) and **Check N**, which steps through every hit that sample got so you can keep it, remove it, or move it to the right drum.
+
 ## How it works
 
 `src/engine/HitDetector.cpp`

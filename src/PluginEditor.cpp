@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "ui/HitReviewer.h"
 
 using namespace ht;
 
@@ -31,13 +32,14 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
         for (auto& f : fs) paths.add (f.getFullPathName());
         addSamples (paths, laneNone);
     }); };
-    bin.onPlay = [this] (int i) { proc.audition (i); };
+    bin.onPlay = [this] (int i) { proc.audition (i); bin.flashSample (i); };
     bin.onRemove = [this] (int i) { proc.removeSample (i); };
     bin.onClick = [this] (int i)
     {
         const auto& s = proc.getSamples();
         if (! juce::isPositiveAndBelow (i, (int) s.size())) return;
         proc.audition (i);   // hear it, to know which drum it is
+        bin.flashSample (i);
         const int lane = s[(size_t) i]->lane;
         if (lane == laneNone) return;
         selectedLane = lane;
@@ -84,7 +86,15 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     // ---- drum panel
     drum.onLaneTab = [this] (int lane) { selectedLane = lane; refreshDrumPanel(); };
     drum.onRange = [this] (int i, int lo, int hi) { proc.setSampleRange (i, lo, hi); };
-    drum.onPlay = [this] (int i) { proc.audition (i); };
+    drum.onPlay = [this] (int i) { proc.auditionLong (i); };
+    drum.onPlayInLoop = [this] (int i) { proc.auditionInLoop (i); };
+    drum.onStepExample = [this] (int i, int step)
+    {
+        if (auto err = proc.stepExample (i, step); err.isNotEmpty()) showError (err);
+        else proc.auditionLong (i);
+    };
+    drum.onSampleSensitivity = [this] (int i, float v) { proc.setSampleSensitivity (i, v); };
+    drum.onCheckHits = [this] (int i) { checkHits (i); };
     drum.onUnassign = [this] (int i) { proc.setSampleLane (i, laneNone); };
     drum.onLaneSensitivity = [this] (int lane, float v)
     {
@@ -139,7 +149,8 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     clearLoopButton.onClick = [this] { proc.clearLoop(); };
 
     playButton.setClickingTogglesState (false);
-    playButton.setTooltip ("Hear the loop, your samples at the hits, or both (pick below). Space also works. "
+    playButton.setTooltip ("Hear the loop, your samples at the hits, or both (pick below). It starts from the playhead: "
+                           "click the waveform to move it. Space also works. "
                            "While it plays it replaces what's coming in on the track.");
     playButton.onClick = [this] { proc.setPreviewPlaying (! proc.isPreviewPlaying()); };
     previewSource.addItemList ({ "Original loop", "Your samples (MIDI)", "Both" }, 1);
@@ -236,6 +247,25 @@ HitTraceEditor::HitTraceEditor (HitTraceProcessor& p) : juce::AudioProcessorEdit
     timeline.onAudition = [this] (int lane, float gain) { if (! proc.isPreviewPlaying()) proc.auditionLane (lane, gain); };
     timeline.onSeek = [this] (double sec) { proc.seekPreview (sec); lastPlayhead = -1.0; };
     timeline.onSection = [this] (double a, double b) { proc.setSection (a, b); };
+    for (int l = 0; l < gv::numLanes; ++l) timeline.allLanes.push_back (l);
+    timeline.onHearAlone = [this] (double sec) { proc.hearAloneAt (sec); };
+    timeline.onHearInLoop = [this] (double sec) { proc.playLoopAt (sec); };
+    timeline.onPickSound = [this] (double sec, int lane)
+    {
+        if (auto err = proc.pickSoundAt (sec, lane); err.isNotEmpty()) { showError (err); return; }
+        proc.auditionLong ((int) proc.getSamples().size() - 1);
+        if (lane >= 0)
+        {
+            selectedLane = lane;
+            for (int p = 0; p < (int) KitView::pieces().size(); ++p)
+            {
+                const auto& ls = KitView::pieces()[(size_t) p].lanes;
+                if (std::find (ls.begin(), ls.end(), lane) != ls.end()) { selectedPiece = p; break; }
+            }
+        }
+        else selectedPiece = KitView::ignorePiece;
+        refreshDrumPanel();
+    };
     setWantsKeyboardFocus (true);
 
     saveMidiButton.onClick = [this]
@@ -445,6 +475,7 @@ void HitTraceEditor::refresh()
         shownLoop = loop;
         shownLoopName = loop != nullptr ? loop->name : juce::String();
         timeline.setAudio (loop != nullptr ? &loop->mono : nullptr, loop != nullptr ? loop->mono.size() / analysisRate : 0.0);
+        timeline.setOnsets (proc.onsetTimes());
     }
     std::vector<int> kitLanes;
     for (auto& smp : proc.getSamples()) if (smp->lane >= 0) kitLanes.push_back (smp->lane);
@@ -513,7 +544,13 @@ void HitTraceEditor::refreshDrumPanel()
     for (int i : proc.samplesOnLane (selectedLane))
     {
         const auto& s = *proc.getSamples()[(size_t) i];
-        st.samples.push_back ({ i, s.name, s.velLo, s.velHi });
+        DrumPanel::SampleInfo info { i, s.name, s.velLo, s.velHi };
+        info.examples = (int) s.examples.size();
+        info.exampleIndex = s.exampleIndex;
+        info.sensitivity = s.sensitivity;
+        info.fromLoop = ! s.examples.empty();
+        for (auto& n : proc.getClip().notes) if (n.sample == i && n.drum == s.lane) ++info.hits;
+        st.samples.push_back (info);
     }
     if (selectedLane >= 0)
     {
@@ -574,23 +611,36 @@ void HitTraceEditor::pushSettings()
 
 void HitTraceEditor::timerCallback()
 {
+    bin.fadeFlashes();
     if (proc.isPreviewPlaying())
     {
         const double ph = proc.previewSeconds();
         const auto& clip = proc.getClip();
-        if (proc.getSettings().previewSource != 0 && lastPlayhead >= 0.0 && ph >= lastPlayhead)
+        // light up every drum and sample as it's heard
+        auto flashBetween = [&] (double from, double to)
+        {
             for (auto& n : clip.notes)
             {
                 const double t = clip.beatToSeconds (n.beat);
-                if (t >= lastPlayhead && t < ph) kit.flashLane (n.drum, (float) n.velocity / 127.0f);
+                if (t >= from && t < to)
+                {
+                    kit.flashLane (n.drum, (float) n.velocity / 127.0f);
+                    bin.flashSample (n.sample, (float) n.velocity / 127.0f);
+                }
             }
+        };
+        if (lastPlayhead >= 0.0)
+        {
+            if (ph >= lastPlayhead) flashBetween (lastPlayhead, ph);
+            else { flashBetween (lastPlayhead, proc.sectionEnd()); flashBetween (proc.sectionStart(), ph); }   // looped round
+        }
         lastPlayhead = ph;
-        timeline.setPlayhead (ph);
+        timeline.setPlayhead (ph, true);
     }
-    else if (lastPlayhead >= 0.0)
+    else
     {
         lastPlayhead = -1.0;
-        timeline.setPlayhead (-1.0);
+        timeline.setPlayhead (proc.getLoop() != nullptr ? proc.cueSeconds() : -1.0, false);
     }
 
     if (proc.isCapturing())
@@ -718,6 +768,34 @@ bool HitTraceEditor::keyPressed (const juce::KeyPress& k)
         return true;
     }
     return false;
+}
+
+void HitTraceEditor::checkHits (int sampleIndex)
+{
+    const auto& ss = proc.getSamples();
+    if (! juce::isPositiveAndBelow (sampleIndex, (int) ss.size())) return;
+    const int lane = ss[(size_t) sampleIndex]->lane;
+    auto r = std::make_unique<HitReviewer>();
+    r->sampleName = ss[(size_t) sampleIndex]->name;
+    for (int l = 0; l < gv::numLanes; ++l)
+        if (l != lane) r->lanes.push_back ({ l, gv::laneName ((gv::Lane) l) });
+    r->getHits = [this, sampleIndex, lane]
+    {
+        std::vector<HitReviewer::HitRef> out;
+        for (auto& n : proc.getClip().notes)
+            if (n.sample == sampleIndex && n.drum == lane) out.push_back ({ n.seconds, n.velocity });
+        std::sort (out.begin(), out.end(), [] (auto& a, auto& b) { return a.seconds < b.seconds; });
+        return out;
+    };
+    r->onShow = [this] (double sec) { timeline.highlightHit (sec); proc.seekPreview (sec); };
+    r->onHearInLoop = [this] (double sec) { proc.playLoopAt (sec); };
+    r->onHearAlone = [this] (double sec) { proc.hearAloneAt (sec); };
+    // edits re-pick straight away, so the reviewer can read the new hits back
+    r->onRemove = [this, lane] (double sec, int) { proc.removeHit (sec, lane); };
+    r->onMove = [this, lane] (double sec, int vel, int newLane) { proc.moveHitToLane (sec, lane, newLane, vel); };
+    r->start();
+    juce::CallOutBox::launchAsynchronously (std::move (r), drum.getScreenBounds().withHeight (40).translated (0, 60)
+                                                                .withX (drum.getScreenX()).withWidth (20), nullptr);
 }
 
 void HitTraceEditor::showError (const juce::String& text)
